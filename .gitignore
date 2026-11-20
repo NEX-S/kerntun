@@ -1,0 +1,7 @@
+/kerntun
+/reference/
+/kmod/*
+!/kmod/*.[ch]
+!/kmod/Makefile
+!/kmod/dkms.conf
+/kmod/*.mod.c

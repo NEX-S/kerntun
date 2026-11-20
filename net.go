@@ -1,0 +1,211 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+const chinaFile = "/var/lib/kerntun/china.txt"
+
+// run executes one command line (split on spaces), feeding it stdin.
+func run(stdin, cmdline string) error {
+	f := strings.Fields(cmdline)
+	cmd := exec.Command(f[0], f[1:]...)
+	cmd.Stdin = strings.NewReader(stdin)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: %w: %s", cmdline, err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
+func sh(cmdlines ...string) error {
+	for _, c := range cmdlines {
+		if err := run("", c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ifindex(name string) (int, error) {
+	ifc, err := net.InterfaceByName(name)
+	if err != nil {
+		return 0, err
+	}
+	return ifc.Index, nil
+}
+
+// readLines returns the non-empty, non-# lines of a file; the upstream domain
+// list keeps disabled entries as # comments.
+func readLines(path string) (lines []string, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	for l := range strings.Lines(string(b)) {
+		if l = strings.TrimSpace(l); l != "" && l[0] != '#' {
+			lines = append(lines, l)
+		}
+	}
+	return lines, err
+}
+
+func setupClient(cfg *ClientConfig) (int, error) {
+	// Private ranges and the server itself (SSH to it must survive a tunnel restart),
+	// plus china.txt in smart mode.
+	direct := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", cfg.Server.String() + "/32"}
+	dns := serverInner
+	if cfg.Mode == "smart" {
+		china, err := readLines(chinaFile)
+		if err != nil {
+			return 0, err
+		}
+		direct = append(direct, china...)
+		dns = cfg.Address.String()
+	}
+
+	for _, l := range [][2]string{{"kt0", "type kerntun"}, {"kv0", "type veth peer name kv1 netns physical"}} {
+		if _, err := net.InterfaceByName(l[0]); err != nil {
+			if err := sh("ip link add " + l[0] + " " + l[1]); err != nil {
+				return 0, err
+			}
+		}
+	}
+	// No IPv6 inside the tunnel; otherwise kt0 autoconfigures a link-local
+	// address and sends router solicitations into it.
+	err := sh("sysctl -w net.ipv6.conf.kt0.disable_ipv6=1",
+		"ip addr replace "+cfg.Address.String()+" peer "+serverInner+" dev kt0",
+		"ip link set kt0 mtu 1280 up",
+		"ip route replace default dev kt0",
+		"ip addr replace 10.98.0.2/30 dev kv0",
+		"ip link set kv0 up",
+		"ip -n physical addr replace 10.98.0.1/30 dev kv1",
+		"ip -n physical link set kv1 up",
+		"ip route flush proto 98",
+		"tc qdisc replace dev kt0 root cake bandwidth "+shape+" overhead 54",
+		"ip netns exec physical sysctl -w net.ipv4.ip_forward=1",
+		"resolvectl dns kt0 "+dns, "resolvectl domain kt0 ~.", "resolvectl llmnr kt0 no", "resolvectl mdns kt0 no")
+	if err != nil {
+		return 0, err
+	}
+
+	var routes strings.Builder
+	for _, p := range direct {
+		fmt.Fprintf(&routes, "route replace %s via 10.98.0.1 dev kv0 proto 98\n", p)
+	}
+	if err := run(routes.String(), "ip -batch -"); err != nil {
+		return 0, err
+	}
+	nft := fmt.Sprintf(`destroy table inet kerntun
+table inet kerntun {
+  set direct4 { type ipv4_addr; flags interval; elements = { %s } }
+  chain input { type filter hook input priority 0;
+    iifname "kv1" drop
+  }
+  chain forward { type filter hook forward priority 0; policy drop;
+    iifname "kv1" ip saddr 10.98.0.2 ip daddr @direct4 accept
+    oifname "kv1" ct state established,related accept
+  }
+  chain postrouting { type nat hook postrouting priority srcnat;
+    iifname "kv1" masquerade
+  }
+}
+`, strings.Join(direct, ", "))
+	if err := run(nft, "ip netns exec physical nft -f -"); err != nil {
+		return 0, err
+	}
+	return ifindex("kt0")
+}
+
+// inPhysical runs f on a thread in the physical netns; sockets it creates stay there.
+func inPhysical[T any](f func() (T, error)) (v T, err error) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread() // never unlocked: the thread dies with the goroutine
+		var ns *os.File
+		if ns, err = os.Open("/run/netns/physical"); err != nil {
+			return
+		}
+		defer ns.Close()
+		if err = unix.Setns(int(ns.Fd()), unix.CLONE_NEWNET); err != nil {
+			return
+		}
+		v, err = f()
+	}()
+	<-done
+	return v, err
+}
+
+func setupServer(cfg *ServerConfig) error {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return err
+	}
+	for _, ifc := range ifaces {
+		if strings.HasPrefix(ifc.Name, "kt-") {
+			if err := sh("ip link del " + ifc.Name); err != nil {
+				return err
+			}
+		}
+	}
+	for _, c := range cfg.Clients {
+		dev := "kt-" + c.Name
+		err := sh("ip link add "+dev+" type kerntun",
+			"sysctl -w net.ipv6.conf."+dev+".disable_ipv6=1",
+			"ip addr add "+serverInner+"/32 peer "+c.Address.String()+"/32 dev "+dev,
+			"ip link set "+dev+" mtu 1280 up",
+			"tc qdisc replace dev "+dev+" root cake bandwidth "+shape+" overhead 54")
+		if err != nil {
+			return err
+		}
+	}
+	if err := sh("sysctl -w net.ipv4.ip_forward=1"); err != nil {
+		return err
+	}
+	return run(fmt.Sprintf(`destroy table inet kerntun
+table inet kerntun {
+  chain input { type filter hook input priority 0;
+    iifname "kt-*" ip daddr 10.99.0.1 meta l4proto { udp, tcp } th dport 53 accept
+    iifname "kt-*" drop
+  }
+  chain forward { type filter hook forward priority 0;
+    iifname "kt-*" fib saddr . iif oif missing drop
+    iifname "kt-*" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+                              172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } drop
+    iifname "kt-*" oifname %[1]q accept
+    oifname "kt-*" ct state established,related accept
+    iifname "kt-*" drop
+  }
+  chain postrouting { type nat hook postrouting priority srcnat;
+    iifname "kt-*" oifname %[1]q masquerade
+  }
+}
+`, cfg.WAN), "nft -f -")
+}
+
+// wanAddr returns the first IPv4 address of the WAN interface, where the server listens.
+func wanAddr(name string) (netip.Addr, error) {
+	ifc, err := net.InterfaceByName(name)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	for _, a := range addrs {
+		if ip, ok := netip.AddrFromSlice(a.(*net.IPNet).IP.To4()); ok {
+			return ip, nil
+		}
+	}
+	return netip.Addr{}, fmt.Errorf("%s has no IPv4 address", name)
+}
