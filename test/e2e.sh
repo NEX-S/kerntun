@@ -5,6 +5,8 @@
 #   init (client: kt0, kv0, daemon, tools) --- physical (wifi0 192.0.2.2, lan0 192.168.50.2) --- lan (192.168.50.10)
 #                                                  | wifi0
 #                                                 isp (8.8.8.8, 114.114.114.114, 223.5.5.5 targets) --- srv (203.0.113.1, VPS)
+#                                                  | phys2
+#   c2 (a second client, global mode) --- c2phys (wifi1 198.51.100.2)
 grep -q virtme /proc/cmdline || { echo "run through test/vm.sh: this loads a kernel module"; exit 2; }
 cd "$(dirname "$0")/.." || exit 1
 T=$(mktemp -d)
@@ -15,7 +17,7 @@ ns() { ip netns exec "$@"; }
 wait_for() { local n=$1; shift; for ((i = 0; i < n * 10; i++)); do eval "$*" && return 0; sleep 0.1; done; return 1; }
 check() { if eval "$2" >/dev/null 2>&1; then echo "PASS $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi; }
 mbit() { iperf3 -c 8.8.8.8 -f m "$@" | awk '/receiver/ { print $7 }'; }
-near_rate() { awk -v r="$1" 'BEGIN { exit !(r >= 75 && r <= 103) }'; }
+near() { awk -v r="$1" -v t="$2" 'BEGIN { exit !(r >= .75 * t && r <= 1.03 * t) }'; } # rate $1 is about $2
 from() { [ "$(ncat --recv-only -w3 "$1" 7)" = "$2" ]; }                           # the echo server at $1 sees us as $2
 answer() { [ "$(dig +short +time=2 +tries=1 @10.99.0.2 "$1")" = "$2" ]; }          # the smart-mode resolver answers $1 with $2
 decoy() { ns physical curl -sk "$@" https://203.0.113.1/ | grep -q "decoy site"; }
@@ -31,6 +33,10 @@ start_client() {
 		pin = "$pin"
 		psk = "$psk"
 		address = "10.99.0.2"
+		down = 200
+		up = 50
+		cn_dns = "223.5.5.5"
+		dns = "10.99.0.1"
 	EOF
 	clog=$T/client-$1.log
 	./kerntun client "$T/client.toml" >"$clog" 2>&1 &
@@ -48,7 +54,7 @@ export PATH=$T/bin:$PATH
 modprobe udp_tunnel
 insmod kmod/kerntun.ko
 
-for n in physical lan isp srv; do
+for n in physical lan isp srv c2 c2phys; do
 	ip netns add $n
 	ns $n sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
 	ip -n $n link set lo up
@@ -56,13 +62,15 @@ done
 ip link add wifi0 netns physical type veth peer name phys netns isp
 ip link add lan0 netns physical type veth peer name eth0 netns lan
 ip link add wan netns srv type veth peer name to-srv netns isp
+ip link add wifi1 netns c2phys type veth peer name phys2 netns isp
 for a in physical,wifi0,192.0.2.2/24 physical,lan0,192.168.50.2/24 lan,eth0,192.168.50.10/24 \
-	isp,phys,192.0.2.1/24 isp,to-srv,203.0.113.2/24 srv,wan,203.0.113.1/24; do
+	isp,phys,192.0.2.1/24 isp,to-srv,203.0.113.2/24 srv,wan,203.0.113.1/24 c2phys,wifi1,198.51.100.2/24 isp,phys2,198.51.100.1/24; do
 	IFS=, read -r n dev addr <<<"$a"
 	ip -n $n addr add "$addr" dev "$dev"
 	ip -n $n link set "$dev" up
 done
 ip -n physical route add default via 192.0.2.1
+ip -n c2phys route add default via 198.51.100.1
 ip -n srv route add default via 203.0.113.2
 ns isp sysctl -qw net.ipv4.ip_forward=1
 for a in 8.8.8.8 114.114.114.114 223.5.5.5; do ip -n isp addr add $a/32 dev lo; done
@@ -93,17 +101,18 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 	-addext subjectAltName=IP:203.0.113.1 -keyout "$T/key.pem" -out "$T/cert.pem" 2>/dev/null
 pin=$(openssl x509 -in "$T/cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64)
 psk=$(head -c32 /dev/urandom | base64)
+psk2=$(head -c32 /dev/urandom | base64)
 echo '<html><body>decoy site</body></html>' >"$T/site/index.html"
 cat >"$T/server.toml" <<-EOF
 	cert = "$T/cert.pem"
 	key = "$T/key.pem"
 	site = "$T/site"
 	wan = "wan"
-	[[client]]
-	name = "laptop"
-	psk = "$psk"
-	address = "10.99.0.2"
+	bandwidth = 100
 EOF
+mkdir "$T/clients"
+printf 'name = "laptop"\npsk = "%s"\n' "$psk" >"$T/clients/10.99.0.2.toml"
+printf 'name = "second"\npsk = "%s"\n' "$psk2" >"$T/clients/10.99.0.3.toml"
 ns srv ./kerntun server "$T/server.toml" >"$T/server.log" 2>&1 &
 wait_for 10 'ns srv ss -lun | grep -q :443'
 ns srv python3 -I "$T/dns.py" 10.99.0.1 2.2.2.2 &
@@ -125,11 +134,31 @@ check "1. target sees the server WAN address (tcp)" 'from 8.8.8.8 203.0.113.1'
 
 down=$(mbit -t 8 -R)
 up=$(mbit -t 8)
-check "2. iperf3 download ${down} Mbit/s (want ~100)" 'near_rate $down'
-check "2. iperf3 upload ${up} Mbit/s (want ~100)" 'near_rate $up'
+check "2. iperf3 download ${down} Mbit/s (want ~100: the server's bandwidth, below the client's 200)" 'near $down 100'
+check "2. iperf3 upload ${up} Mbit/s (want ~50: the client's up)" 'near $up 50'
 check "3. nmap -sS open and closed port as from srv" 'same_as_srv -sS -p 7,9'
 check "3. nmap -sU open and closed port as from srv" 'same_as_srv -sU -p 53,54'
 check "5. LAN host reachable, sees physical's LAN address" 'from 192.168.50.10 192.168.50.2'
+
+# ---- a second client at the same time, in its own pair of netns ---------------------------------
+cat >"$T/c2.toml" <<-EOF
+	mode = "global"
+	server = "203.0.113.1"
+	pin = "$pin"
+	psk = "$psk2"
+	address = "10.99.0.3"
+	down = 100
+	up = 100
+	cn_dns = "223.5.5.5"
+	dns = "10.99.0.1"
+EOF
+ns c2 sh -c "mount --bind /run/netns/c2phys /run/netns/physical && exec ./kerntun client $T/c2.toml" >"$T/client-2.log" 2>&1 &
+client2=$!
+check "11. second client is up" 'wait_for 20 "grep -q \"connected over\" \"\$T/client-2.log\""'
+check "11. second client's traffic leaves from the server" '[ "$(ns c2 ncat --recv-only -w3 8.8.8.8 7)" = 203.0.113.1 ]'
+check "11. first client still works" 'from 8.8.8.8 203.0.113.1'
+kill $client2
+ip -n c2 link del kt0
 
 # Traffic of every kind, so the leak check below has something to find.
 {
@@ -152,7 +181,9 @@ switch=$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
 check "6. client switched to TCP in ${switch}s (want <=10)" 'awk -v s=$switch "BEGIN { exit !(s <= 10) }"'
 check "6. ping over TCP" 'ping -c3 -W2 8.8.8.8'
 tcp=$(mbit -t 5)
-check "6. iperf3 over TCP ${tcp} Mbit/s (want ~100)" 'near_rate $tcp'
+check "6. iperf3 upload over TCP ${tcp} Mbit/s (want ~50)" 'near $tcp 50'
+tcp=$(mbit -t 5 -R)
+check "6. iperf3 download over TCP ${tcp} Mbit/s (want ~100)" 'near $tcp 100'
 check "6. TLS 17 03 03 records on TCP/443" 'wifi3 "tcp port 443 and tcp[((tcp[12]&0xf0)>>2):2]=0x1703 and tcp[((tcp[12]&0xf0)>>2)+2]=0x03"'
 ns isp nft delete table inet block
 check "6. UDP trial brings UDP back" 'wait_for 100 "grep -q \"udp trial succeeded\" \"\$clog\""'
@@ -196,7 +227,8 @@ check "9. other domain answered through the tunnel" 'answer a.example.org 2.2.2.
 # ---- teardown: the server's QUIC socket must survive losing its kernel hook, and the module must unload
 kill $client
 ip link del kt0
-ip -n srv link del kt-laptop
+ip -n srv link del kt-2
+ip -n srv link del kt-3
 check "10. HTTP/3 still served after the kernel hook is gone" 'decoy --http3-only'
 check "10. rmmod kerntun" 'rmmod kerntun'
 check "10. no kernel warnings" '! dmesg | grep -E "WARNING|BUG:|Oops|RIP:"'

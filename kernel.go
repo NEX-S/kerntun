@@ -190,15 +190,16 @@ func withFD(c syscall.Conn, f func(fd int) error) error {
 	return ferr
 }
 
-// installTCP sets the DESIGN 4.3 socket options on conn and hands it to the
-// kernel. The caller closes conn afterwards; the kernel keeps its own reference.
-func installTCP(k *kernel, ifindex int, conn *net.TCPConn, keys *sessionKeys) (id uint32, err error) {
+// installTCP sets the DESIGN 4.3 socket options on conn, for sending at tx and
+// receiving at rx Mbit/s, and hands it to the kernel. The caller closes conn
+// afterwards; the kernel keeps its own reference.
+func installTCP(k *kernel, ifindex int, conn *net.TCPConn, keys *sessionKeys, tx, rx int) (id uint32, err error) {
+	tx, rx = tx*125000, rx*125000 // bytes per second
 	err = withFD(conn, func(fd int) error {
-		buf := int(rate * 2 * 300 / 1000)
 		for _, o := range []struct{ level, opt, val int }{
-			{unix.SOL_SOCKET, unix.SO_MAX_PACING_RATE, int(rate * 105 / 100)},
-			{unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, buf},
-			{unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, buf},
+			{unix.SOL_SOCKET, unix.SO_MAX_PACING_RATE, tx * 105 / 100},
+			{unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, tx * 2 * 300 / 1000},
+			{unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, rx * 2 * 300 / 1000},
 			{unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, 128 << 10},
 			{unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(15 * time.Second / time.Millisecond)},
 			{unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1},

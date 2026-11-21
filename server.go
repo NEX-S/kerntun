@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -19,16 +22,18 @@ import (
 type quicConnKey struct{}
 
 type peer struct {
-	name    string
-	ifindex int
-	psk     psk
+	name, dev string
+	address   netip.Addr
+	ifindex   int
+	psk       psk
 }
 
 type server struct {
-	k     *kernel
-	peers []peer
-	udp   *net.UDPConn
-	site  http.Handler
+	k         *kernel
+	peers     []peer
+	bandwidth int
+	udp       *net.UDPConn
+	site      http.Handler
 }
 
 func runServer(path string) error {
@@ -36,29 +41,44 @@ func runServer(path string) error {
 	if _, err := toml.DecodeFile(path, cfg); err != nil {
 		return err
 	}
-	if err := setupServer(cfg); err != nil {
+	s := &server{bandwidth: cfg.Bandwidth, site: http.FileServer(http.Dir(cfg.Site))}
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(path), "clients", "*.toml"))
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		var c ServerClient
+		if _, err := toml.DecodeFile(f, &c); err != nil {
+			return err
+		}
+		p := peer{name: c.Name}
+		if p.address, err = netip.ParseAddr(strings.TrimSuffix(filepath.Base(f), ".toml")); err != nil {
+			return err
+		}
+		p.dev = "kt-" + strconv.Itoa(int(p.address.As4()[3]))
+		if p.psk, err = parsePSK(c.PSK); err != nil {
+			return err
+		}
+		s.peers = append(s.peers, p)
+	}
+	if err := setupServer(cfg, s.peers); err != nil {
 		return err
 	}
 	wan, err := wanAddr(cfg.WAN)
 	if err != nil {
 		return err
 	}
-	s := &server{site: http.FileServer(http.Dir(cfg.Site))}
 	if s.k, err = openKernel(); err != nil {
 		return err
 	}
-	for _, c := range cfg.Clients {
-		p := peer{name: c.Name}
-		if p.ifindex, err = ifindex("kt-" + c.Name); err != nil {
-			return err
-		}
-		if p.psk, err = parsePSK(c.PSK); err != nil {
+	for i := range s.peers {
+		p := &s.peers[i]
+		if p.ifindex, err = ifindex(p.dev); err != nil {
 			return err
 		}
 		if err = s.k.devSet(p.ifindex, 0); err != nil {
 			return err
 		}
-		s.peers = append(s.peers, p)
 	}
 
 	https, web := netip.AddrPortFrom(wan, port), netip.AddrPortFrom(wan, 80)
@@ -115,16 +135,34 @@ func (s *server) authenticate(r *http.Request) (*peer, *sessionKeys) {
 // kernel session.
 func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 	if p, keys := s.authenticate(r); p != nil {
-		if qc, ok := r.Context().Value(quicConnKey{}).(*quic.Conn); ok {
+		down, err := s.shape(r, p)
+		if err != nil {
+			log.Printf("%s: %v", p.name, err)
+		} else if qc, ok := r.Context().Value(quicConnKey{}).(*quic.Conn); ok {
 			s.installUDP(p, keys, qc)
 		} else if h, ok := w.(http.Hijacker); ok {
-			if err := s.handoffTCP(h, r, p, keys); err != nil {
+			if err := s.handoffTCP(h, r, p, keys, down); err != nil {
 				log.Printf("%s: tcp session: %v", p.name, err)
 			}
 			return
 		}
 	}
 	s.site.ServeHTTP(w, r)
+}
+
+// shape sets the rate the server sends to p at: what the client's line takes,
+// from its down cookie, but no more than the server's bandwidth.
+func (s *server) shape(r *http.Request, p *peer) (int, error) {
+	c, err := r.Cookie("down")
+	if err != nil {
+		return 0, err
+	}
+	down, err := strconv.Atoi(c.Value)
+	if err != nil {
+		return 0, err
+	}
+	down = min(down, s.bandwidth)
+	return down, cake(p.dev, down)
 }
 
 func (s *server) installUDP(p *peer, keys *sessionKeys, qc *quic.Conn) {
@@ -149,7 +187,7 @@ func (s *server) installUDP(p *peer, keys *sessionKeys, qc *quic.Conn) {
 // handoffTCP answers with the site page on the hijacked connection, then gives
 // the socket to the kernel. The tls.Conn is never closed on success: that
 // would send close_notify on a connection the kernel now owns.
-func (s *server) handoffTCP(h http.Hijacker, r *http.Request, p *peer, keys *sessionKeys) (err error) {
+func (s *server) handoffTCP(h http.Hijacker, r *http.Request, p *peer, keys *sessionKeys, down int) (err error) {
 	conn, rw, err := h.Hijack()
 	if err != nil {
 		return err
@@ -172,7 +210,7 @@ func (s *server) handoffTCP(h http.Hijacker, r *http.Request, p *peer, keys *ses
 	}
 	raw := conn.(*tls.Conn).NetConn().(*net.TCPConn)
 	defer raw.Close()
-	id, err := installTCP(s.k, p.ifindex, raw, keys)
+	id, err := installTCP(s.k, p.ifindex, raw, keys, down, s.bandwidth)
 	if err == nil {
 		log.Printf("%s: tcp session %d from %v", p.name, id, raw.RemoteAddr())
 	}

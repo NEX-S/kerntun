@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -230,7 +231,7 @@ func (c *client) authRequest(ctx context.Context, cs tls.ConnectionState) (*http
 	if err != nil {
 		return nil, nil, err
 	}
-	req.Header.Set("Cookie", "sid="+c.psk.cookie(ekm))
+	req.Header.Set("Cookie", "sid="+c.psk.cookie(ekm)+"; down="+strconv.Itoa(c.cfg.Down))
 	return req, c.psk.keys(ekm, false), nil
 }
 
@@ -309,6 +310,6 @@ func (c *client) connectTCP(ctx context.Context, s *session) (err error) {
 	if _, err = io.Copy(io.Discard, resp.Body); err != nil {
 		return err
 	}
-	s.id, err = installTCP(c.k, c.ifindex, tcp, keys)
+	s.id, err = installTCP(c.k, c.ifindex, tcp, keys, c.cfg.Up, c.cfg.Down)
 	return err
 }

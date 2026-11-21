@@ -1,30 +1,34 @@
 #!/bin/bash
 # One-command client:   sudo kerntun-up   |   sudo kerntun-up down
-# up moves the Wi-Fi and NetworkManager into netns "physical", starts kerntun with
-# /etc/kerntun/client.toml and checks a CN site, a foreign site and $KEEP (if set: a host
-# the caller must not lose); any failure restores the original network. Everything lives
-# under /run, so a reboot restores it too. It reruns itself as a transient systemd unit, so
-# a terminal or SSH session dropped by the network switch cannot stop it halfway.
+# up moves the network cards (wired and Wi-Fi) and NetworkManager into netns "physical", starts
+# kerntun with /etc/kerntun/client.toml and checks a CN site, a foreign site and $KEEP (if set: a
+# host the caller must not lose); any failure restores the original network. Cards plugged in
+# while it is up follow them. Everything lives under /run, so a reboot restores it too. It reruns
+# itself as a transient systemd unit, so a terminal or SSH session dropped by the network switch
+# cannot stop it halfway.
 set -u
 [ -n "${INVOCATION_ID:-}" ] || exec systemd-run -q --unit kerntun-up --collect --wait --pipe -E KEEP="${KEEP:-}" "$(readlink -f "$0")" "$@"
 log=/run/kerntun-up.log
 keep=${KEEP:-}
+rule=/run/udev/rules.d/90-kerntun.rules
 say() { echo "$(date +%T) $*" | tee -a "$log"; }
 wait_for() { local n=$1; shift; for ((i = 0; i < n; i++)); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 in_physical() { ip netns exec physical "$@"; }
 
 down() {
 	say "restoring the original network"
+	rm -f "$rule" && udevadm control --reload
 	systemctl stop kerntun-client 2>/dev/null
 	ip link del kt0 2>/dev/null
 	ip link del kv0 2>/dev/null
 	modprobe -r kerntun 2>/dev/null
 	systemctl stop NetworkManager wpa_supplicant
-	phy=$(in_physical iw dev 2>/dev/null | awk '/^phy#/ { print "phy" substr($1, 5); exit }')
-	[ -n "$phy" ] && in_physical iw phy "$phy" set netns 1
+	# Wi-Fi goes back with its phy; what is left besides lo is wired.
+	for p in $(in_physical iw phy 2>/dev/null | awk '/^Wiphy/ { print $2 }'); do in_physical iw phy "$p" set netns 1; done
+	for d in $(ip -n physical -o link show 2>/dev/null | awk -F': ' '$2 != "lo" { print $2 }'); do ip -n physical link set "$d" netns 1; done
 	rm -f /run/systemd/system/{NetworkManager,wpa_supplicant}.service.d/kerntun.conf /run/NetworkManager/conf.d/kerntun.conf
 	systemctl daemon-reload
-	ip netns del physical 2>/dev/null # also returns any phy still inside
+	ip netns del physical 2>/dev/null
 	systemctl start NetworkManager
 	wait_for 60 sh -c 'ip route show default | grep -q .' && [ -s /run/kerntun-routes ] && ip -batch /run/kerntun-routes 2>/dev/null
 	say "restored"
@@ -40,15 +44,16 @@ if [ "${1:-}" = down ]; then
 fi
 [ -e /run/netns/physical ] && { echo "kerntun is already up"; exit 0; }
 : >"$log"
-wifi=$(iw dev | awk '/Interface/ { print $2; exit }')
-phy=$(iw dev | awk '/^phy#/ { print "phy" substr($1, 5); exit }')
-[ -n "$phy" ] || fail "no Wi-Fi"
-# Routes on the Wi-Fi that NetworkManager does not own vanish when it leaves this netns.
-ip route show table all dev "$wifi" | grep -vE '^(local|broadcast)|proto (kernel|dhcp|ra)' | sed "s/^/route replace /; s/\$/ dev $wifi/" >/run/kerntun-routes
+# The network cards: every netdev with a device behind it.
+cards=$(for d in /sys/class/net/*; do [ -e "$d/device" ] && echo "${d##*/}"; done)
+# Routes on them that NetworkManager does not own vanish when they leave this netns.
+for d in $cards; do
+	ip route show table all dev "$d" | grep -vE '^(local|broadcast)|proto (kernel|dhcp|ra)' | sed "s/^/route replace /; s/\$/ dev $d/"
+done >/run/kerntun-routes
 
 modprobe kerntun || fail "modprobe kerntun"
 ip netns add physical || fail "ip netns add physical"
-mkdir -p /run/systemd/system/{NetworkManager,wpa_supplicant}.service.d /run/NetworkManager/conf.d
+mkdir -p /run/systemd/system/{NetworkManager,wpa_supplicant}.service.d /run/NetworkManager/conf.d /run/udev/rules.d
 printf '[Service]\nNetworkNamespacePath=/run/netns/physical\nReadOnlyPaths=/sys\n' >/run/systemd/system/NetworkManager.service.d/kerntun.conf
 printf '[Service]\nNetworkNamespacePath=/run/netns/physical\n' >/run/systemd/system/wpa_supplicant.service.d/kerntun.conf
 # NetworkManager in physical must leave init alone (its resolved, the shared /etc/resolv.conf, the
@@ -72,11 +77,20 @@ enabled=false
 EOF
 systemctl daemon-reload
 systemctl stop NetworkManager wpa_supplicant
-iw phy "$phy" set netns name physical || fail "moving $phy into physical"
+# A wireless netdev cannot change netns alone: it moves with its phy.
+for d in $cards; do
+	[ -e "/sys/class/net/$d/phy80211" ] || ip link set "$d" netns physical || fail "moving $d into physical"
+done
+for p in $(iw phy 2>/dev/null | awk '/^Wiphy/ { print $2 }'); do
+	iw phy "$p" set netns name physical || fail "moving $p into physical"
+done
+printf 'SUBSYSTEM=="net", ACTION=="add", TEST=="device", TEST!="phy80211", RUN+="/usr/sbin/ip link set $name netns physical"\nSUBSYSTEM=="ieee80211", ACTION=="add", RUN+="/usr/sbin/iw phy $name set netns name physical"\n' >"$rule"
+udevadm control --reload
 systemctl start NetworkManager || fail "starting NetworkManager in physical"
-say "waiting for the Wi-Fi in physical"
-wait_for 60 in_physical ping -c1 -W1 223.5.5.5 || fail "no connectivity in physical"
-say "physical is online: $(in_physical ip -4 -o addr show dev "$wifi" | awk '{print $4}')"
+say "waiting for the network in physical"
+cn_dns=$(sed -n 's/^cn_dns = "\([^"]*\)"/\1/p' /etc/kerntun/client.toml)
+wait_for 60 in_physical ping -c1 -W1 "$cn_dns" || fail "no connectivity in physical"
+say "physical is online: $(in_physical ip -4 route get "$cn_dns" | head -1)"
 
 systemctl stop kerntun-client 2>/dev/null
 systemctl reset-failed kerntun-client 2>/dev/null

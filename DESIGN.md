@@ -25,14 +25,14 @@
 │ 应用、容器、VM、chrony、resolved…              │   │ wlp0s20f3 (phy0)                  │
 │        │ default route                        │   │ NetworkManager, wpa_supplicant    │
 │        ▼                                      │   │                                   │
-│ kt0 (kerntun, MTU 1280, cake 100mbit) ────────┼──▶│ 外层 UDP/TCP socket（守护进程在   │──▶ ISP ──▶ VPS
+│ kt0 (kerntun, MTU 1280, cake <up>) ────────┼──▶│ 外层 UDP/TCP socket（守护进程在   │──▶ ISP ──▶ VPS
 │ kerntun 守护进程：握手、genetlink、DNS、切换    │   │ 这里创建，交给内核）              │
 │ 私网段[+CN] 直连路由 → kv0 ══ veth ════════════┼──▶│ kv1 → forward(@direct4) → NAT     │──▶ LAN / ISP（直连）
 └──────────────────────────────────────────────┘   └───────────────────────────────────┘
 
 服务端（VPS，单 netns）
 UDP/TCP 443 ── kerntun 守护进程：quic-go/http3 + net/http 静态站，认证后建立内核会话
-内核会话 ──▶ kt-<客户端>（cake 100mbit）──▶ forward / masquerade ──▶ eth0
+内核会话 ──▶ kt-<客户端>（cake <down>）──▶ forward / masquerade ──▶ eth0
 ```
 
 ## 2. 内核模块 kerntun.ko
@@ -162,7 +162,7 @@ static void kt_cc_init(struct sock *sk)
 static void kt_cc_update(struct sock *sk)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	u64 rate = READ_ONCE(sk->sk_max_pacing_rate);     /* 字节/秒，用户态设为 1.05 × 100 Mbit/s */
+	u64 rate = READ_ONCE(sk->sk_max_pacing_rate);     /* 字节/秒，用户态设为该方向配置速率的 1.05 倍 */
 	u64 cwnd = div_u64(2 * rate * (tp->srtt_us >> 3), USEC_PER_SEC * tp->mss_cache);
 
 	tcp_snd_cwnd_set(tp, clamp_t(u64, cwnd, 4, tp->snd_cwnd_clamp));
@@ -297,7 +297,7 @@ prk = HKDF-Extract(salt=kdf_key, ikm=ekm)
 - `SO_MAX_PACING_RATE` = 1.05R
 - `SO_SNDBUFFORCE`、`SO_RCVBUFFORCE` = 2×R×300 ms
 
-R 固定为 100 Mbit/s，两个方向相同（`config.go` 的 `shape` 和 `rate` 常量），不在配置文件里。
+R 来自配置：客户端的 `up`/`down` 分别是本线的上行/下行速率，服务端的 `bandwidth` 是总出口速率；单位都是 Mbit/s。
 - `TCP_NOTSENT_LOWAT=128K`
 - `TCP_USER_TIMEOUT=15s`
 - `SO_KEEPALIVE`，`TCP_KEEPIDLE=25`，`TCP_KEEPINTVL=5`，`TCP_KEEPCNT=3`
@@ -363,14 +363,14 @@ R 固定为 100 Mbit/s，两个方向相同（`config.go` 的 `shape` 和 `rate`
 
 **启动时先删除所有 kt-* 设备，再 bind 443。** 上一个进程留下的会话还持有 443 的 UDP socket；删除设备会在进程上下文里同步释放这些引用，否则新进程 bind 会得到 EADDRINUSE。删掉的会话会让客户端重连，服务端重启很少见，可以接受。
 
-然后对每个客户端：
+然后对每个客户端（设备名取地址最后一段，例如 `10.99.0.2` → `kt-2`）：
 ```
-ip link add kt-<name> type kerntun
-ip addr add 10.99.0.1/32 peer 10.99.0.<n>/32 dev kt-<name>
-ip link set kt-<name> mtu 1280 up
-tc qdisc replace dev kt-<name> root cake bandwidth 100mbit overhead 54
+ip link add kt-2 type kerntun
+ip addr add 10.99.0.1/32 peer 10.99.0.2/32 dev kt-2
+ip link set kt-2 mtu 1280 up
 sysctl -w net.ipv4.ip_forward=1
 ```
+服务端的 `bandwidth` 在 WAN 上挂一个总出口 cake；每次客户端认证时，再按它的 `down` 在对应 kt 设备上挂 cake，取两者较小值。
 
 `nft -f`（第一行先删旧表，与新表在同一个事务里原子替换）：
 ```
@@ -399,7 +399,7 @@ table inet kerntun {
 整个布局由 `kerntun-up`（仓库里的 `up.sh`）在运行时建立，全部写在 `/run`：`kerntun-up down` 或重启都回到原来的网络。
 
 **`sudo kerntun-up` 依次：**
-1. 记下 Wi-Fi 上不归 NM 管的路由（`/run/kerntun-routes`）：phy 离开 init 时内核会删掉它们，`down` 时恢复。
+1. 找出所有有物理设备的网卡（有线和 Wi-Fi），记下它们上面不归 NM 管的路由（`/run/kerntun-routes`）：离开 init 时内核会删掉它们，`down` 时恢复。
 2. `modprobe kerntun`，`ip netns add physical`。
 3. 在 `/run/systemd/system` 给 NetworkManager 和 wpa_supplicant 写 drop-in：`NetworkNamespacePath=/run/netns/physical`；NM 另加 `ReadOnlyPaths=/sys`，让它进入不用 udev 的模式（V0 验证）。
 4. 在 `/run/NetworkManager/conf.d` 写 NM 配置：
@@ -421,11 +421,11 @@ unmanaged-devices=interface-name:kv1   # 否则 NM 把 kv1 当有线网卡接管
 enabled=false
 ```
    `dns=default` 不能省：本机 `/etc/resolv.conf` 指向 resolved 的 stub，NM 会自动选 `dns=systemd-resolved`，按 ifindex 把 ISP 的 DNS 推给 init 里的 resolved；现在只是碰巧 init 里没有同号的接口才失败。
-5. 停掉 NM 和 wpa_supplicant，`iw phy <phy> set netns name physical`，再启动 NM，它和 wpa_supplicant 都跑在 physical 里。
-6. physical 里 ping 通 223.5.5.5 后，以临时单元 `kerntun-client` 启动 `kerntun client /etc/kerntun/client.toml`。
+5. 停掉 NM 和 wpa_supplicant，把有线网卡直接移入 physical，把 Wi-Fi 的整个 phy 移入 physical，再启动 NM，它和 wpa_supplicant 都跑在 physical 里。运行中新插入的网卡由 `/run/udev/rules.d/90-kerntun.rules` 自动移入。
+6. physical 里 ping 通配置的 `cn_dns` 后，以临时单元 `kerntun-client` 启动 `kerntun client /etc/kerntun/client.toml`。
 7. 自检：国内站直连、国外站走隧道；设置了 `KEEP=主机:端口` 时再检查它可达。任一步失败都执行 `down`。
 
-脚本以临时 systemd 单元重新执行自己，网络切换让终端或 SSH 掉线也不会中断它。只移 Wi-Fi 的 phy：之后插入的有线网卡出生在 init，没有 NM 配置它，既不泄漏也不可用。
+脚本以临时 systemd 单元重新执行自己，网络切换让终端或 SSH 掉线也不会中断它。有线网卡和 Wi-Fi 都处理；没有物理网卡时启动会失败并回滚。
 
 **全局模式另需的一次性系统设置（手动）：**
 - 删掉 `/etc/chrony.conf` 的 `sourcedir /run/chrony-dhcp`。
@@ -439,7 +439,7 @@ enabled=false
    - 已存在就沿用（重启后内核里的会话还在）；
    - `ip addr replace 10.99.0.<n> peer 10.99.0.1 dev kt0`，MTU 1280；
    - `ip route replace default dev kt0`；
-   - `tc qdisc replace … cake bandwidth 100mbit overhead 54`。
+   - `tc qdisc replace … cake bandwidth <up>mbit overhead 54`。
 3. 不给 IPv6 地址和路由。
 4. 外层 socket 用下面这个函数在 physical 中创建。它用一个锁定线程、用完即弃的 goroutine：goroutine 结束时 Go 运行时会销毁这个线程，被切换过 ns 的线程不会留下来。
 
@@ -537,22 +537,22 @@ resolvectl mdns kt0 no
 **智能模式**：`dns.go`，约 150 行。
 - **监听**：在 kt0 自己的地址 `10.99.0.2:53` 上同时监听 UDP 和 TCP。不用 127.x，因为 resolved 不缓存来自 127/8 的回答。设置 `resolvectl dns kt0 10.99.0.2`。
 - **分流**：用 `golang.org/x/net/dns/dnsmessage` 只解析问题段的名字，按标签从长到短查名单 map（最多约 5 次）：
-  - 命中 → 转发到 `223.5.5.5:53`。它在 CN 前缀里，经直连路由 → kv0 直连。
-  - 未命中（全部境外域名，以及名单没收录的域名）→ 转发到 `10.99.0.1:53`，经隧道到 VPS 上的 unbound，再由它用 DoT 发出。境外域名从不以明文离开本机，也从不经过国内解析器。
+  - 命中 → 转发到配置的 `cn_dns:53`（默认 `223.5.5.5`）。它在 CN 前缀里，经直连路由 → kv0 直连。
+  - 未命中（全部境外域名，以及名单没收录的域名）→ 转发到配置的 `dns:53`（默认 `10.99.0.1`），经隧道到 VPS 上的 unbound，再由它用 DoT 发出。境外域名从不以明文离开本机，也从不经过国内解析器。
 - **转发**：原样转发字节，保留 ID、EDNS 和 TC 位；TCP 查询用 TCP 转发；上游出错就回 SERVFAIL（把查询的 QR 置位、RCODE 设为 2 原样返回）；不缓存，不交叉回退。
 - **名单**：felixonmars 的 `accelerated-domains.china.conf`，从 `server=/域名/…` 行里取出域名。
 - **切换模式时**：改 kt0 的 DNS 地址，再执行 `resolvectl flush-caches`。
 
 **数据更新**（只有智能模式需要）：
 - 文件：`accelerated-domains.china.conf`（域名）和 china-operator-ip 的 `china.txt`（v4 前缀），放在 `/var/lib/kerntun/`。
-- 更新方式：重跑 `deploy.sh`。它让 VPS 下载这两个文件再经 SSH 取回（隧道建立前家宽常常连不上 GitHub），然后 `sudo kerntun-up down && sudo kerntun-up` 生效。
+- 更新方式：重跑 `install.sh`。它让 VPS 下载这两个文件再经 SSH 取回（隧道建立前家宽常常连不上 GitHub），然后 `sudo kerntun-up down && sudo kerntun-up` 生效。
 - 守护进程启动时读入这两个文件，生成直连路由、physical 里的 nft 集合和名单 map。文件缺失或损坏就直接报错退出。
 
 ## 8. 用户态程序
 
 ```
 main.go       kerntun client|server CONFIG
-config.go     TOML 配置、固定速率常量
+config.go     TOML 配置、地址与速率定义
 handshake.go  PSK/HKDF 派生、认证 cookie、钉扎与客户端的 CurveID 检查
 kernel.go     genetlink：SESSION_NEW / SESSION_DEL / DEV_SET / DEV_GET；TCP 交接前的 socket 选项
 server.go     443 上的 H3 与 HTTPS 监听、处理函数（认证 → 会话）、静态站、证书热加载、死会话清理；
@@ -561,7 +561,8 @@ client.go     连接、交接、每秒循环（§5）
 net.go        kt 设备、cake、路由、veth 直连旁路、physical 与服务端的 nft、resolvectl、inPhysical
 dns.go        智能模式的按名单转发器（§7）
 up.sh         客户端启停，装为 kerntun-up（§6.2）
-deploy.sh     一键部署两端（§9）
+deploy.sh     服务端一键部署（§9）
+install.sh    客户端注册与一键安装（§9）
 test/vm.sh    在 virtme-ng 启动的一次性 VM 里以 root 运行脚本
 test/e2e.sh   单个 VM 里的完整拓扑端到端测试（§10）
 ```
@@ -580,6 +581,10 @@ sni = ""                        # 有域名时填域名；空 = 按 IP 访问，
 pin = "base64(SHA-256(SPKI))"   # 服务器认证只看它
 psk = "base64(32 字节)"
 address = "10.99.0.2"
+down = 300                      # 本线下行 Mbit/s，服务端按它整形
+up = 30                         # 本线上行 Mbit/s，客户端按它整形
+cn_dns = "223.5.5.5"           # 智能模式名单内域名的国内 DNS，直连
+dns = "10.99.0.1"               # 其他域名经隧道查询的 DNS
 ```
 
 **服务端配置示例：**
@@ -588,32 +593,29 @@ cert = "/etc/kerntun/fullchain.pem"   # 有域名用域名证书，没有用 IP 
 key = "/etc/kerntun/privkey.pem"
 site = "/srv/www"
 wan = "eth0"
+bandwidth = 100                 # 服务端总出口 Mbit/s
 
-[[client]]
-name = "laptop"
-psk = "base64(32 字节)"
-address = "10.99.0.2"
+# 每个客户端一个文件：/etc/kerntun/clients/10.99.0.2.toml
+# name = "laptop"
+# psk = "base64(32 字节)"
 ```
 
 ## 9. 构建与部署
 
-- **模块**：`make -C /lib/modules/$(uname -r)/build M=$PWD/kmod`；装 DKMS（`dkms.conf` 5 行），内核更新后自动重编。装好后用 `modprobe kerntun`，它会先加载依赖的 `udp_tunnel`；直接 `insmod` 要先手动 `modprobe udp_tunnel`。保留上一个可启动内核（Fedora 默认 `installonly_limit=3`）。
+- **模块**：`make -C /lib/modules/$(uname -r)/build M=$PWD/kmod`；装 DKMS（`dkms.conf` 5 行），内核更新后自动重编。服务端单元启动前自动 `modprobe kerntun`，停止时卸载模块。保留上一个可启动内核。
 - **用户态**：`CGO_ENABLED=0 go build`，单静态二进制。
-- **服务端一键部署**：`./deploy.sh VPS_IP`，再输入 root 密码（也可以从管道输入；不放在命令行参数里，避免进 shell 历史和 `ps`）。
+- **服务端一键部署**：`./deploy.sh root@VPS_IP [-p 端口] 服务端带宽`，带宽单位 Mbit/s，例如 `./deploy.sh root@203.0.113.10 -p2222 100`。SSH 认证交给本机 ssh（密钥或它自己的密码提示），不把密码放进脚本或命令行。
   - **前提**：VPS 是 Ubuntu/Debian；UDP/TCP 443 和 TCP 80 空闲，且云防火墙放行。
-  - **SSH**：用 `SSH_ASKPASS` 自动应答密码，所有调用复用一条连接，首次连接时记下主机密钥。
-  - **内核低于 7.3 时**：
-    1. 核对 Zabbly 签名密钥指纹后装 `linux-zabbly`；
-    2. 用 `grub-reboot` 只启动一次新内核，起不来的话从控制台重启即回到旧内核；
-    3. 确认新内核正常后把 `GRUB_DEFAULT` 恢复为 0，即总是最新内核。
-  - **安装内容**：DKMS 模块、unbound（DoT 转发）、snap 版 certbot、诱饵站点 `/srv/www`、`/etc/kerntun/server.toml`，然后启动 `kerntun.service`。它在停止时卸载模块，所以重跑后 `restart` 加载的是新装的模块。
-  - **证书**：申请 Let's Encrypt 的 IP 证书，短期证书、`--reuse-key`，由 certbot 的 timer 自动续期，服务端每次握手时读取。
-  - **本机**：DKMS 模块、`/usr/local/bin/kerntun`、`/usr/local/sbin/kerntun-up`、两份名单（§7），以及 `/etc/kerntun/client.toml`（0600，PSK 和钉扎都已填好；`mode` 默认 smart，重跑时保留原来的值）。之后直接 `sudo kerntun-up`。
-  - **VPN 开着时重跑**：客户端把服务器地址本身也列为直连，SSH 不经隧道，服务端重启不会打断部署；客户端随后自动重连。
-  - **可重复运行**：已有的 PSK 和证书沿用，其余全部升级。只用 `--no-upgrade` 安装缺的包，不升级已有的包。
-  - **有域名时**：手动把配置里的证书路径换成域名证书，客户端的 `sni` 填域名。
-- **客户端一键启停**：启动用 `sudo kerntun-up`，关闭用 `sudo kerntun-up down`（§6.2）。已启动时再 `up`、未启动时 `down`，都只提示、不做改动。
-  - **V0 结论**：2026-11-20 在本机实测，NetworkManager 在 physical 里 4 秒内重连 Wi-Fi，通过。
+  - **内核低于 7.3 时**：核对 Zabbly 签名密钥指纹后装 `linux-zabbly`，用 `grub-reboot` 只启动一次新内核，确认正常后恢复 `GRUB_DEFAULT=0`。
+  - **安装内容**：DKMS 模块、unbound（DoT 转发）、snap 版 certbot、诱饵站点 `/srv/www`、`/etc/kerntun/server.toml` 和 `kerntun.service`。证书和 `clients/` 中已注册的设备在重跑时保留。
+- **客户端一键安装**：在每台 Fedora 客户端运行 `./install.sh root@VPS_IP [-p 端口] 下行/上行 [内网地址] [名字]`，例如 `./install.sh root@203.0.113.10 -p2222 300/30`。只给 `100` 表示上下行都为 100。
+  - 不给地址时自动分配下一个空闲的 `10.99.0.x`；不给名字时用本机 hostname。服务端以 `clients/<地址>.toml` 注册 PSK，重跑同一台不会换地址或 PSK。
+  - 安装 DKMS 模块、服务端编译好的 `/usr/local/bin/kerntun`、`/usr/local/sbin/kerntun-up`、两份名单和 `/etc/kerntun/client.toml`。`mode`、`cn_dns`、`dns` 在重跑时保留。
+  - 安装后启动：`sudo kerntun-up`；停止：`sudo kerntun-up down`。修改 TOML 后重启客户端即可。
+- **多设备**：每台设备独立运行 `install.sh`，使用独立地址和 PSK；服务端为每台设备建立 `kt-<地址最后一段>`。服务端 `bandwidth` 是 WAN 总出口上限，客户端 `down` 是单设备下行上限，`up` 是该设备上行上限。
+- **VPN 开着时重跑**：服务器地址始终直连，SSH 不经隧道；客户端随后自动重连。
+- **有域名时**：把服务端证书路径换成域名证书，客户端 `sni` 填域名；客户端仍只认钉住的公钥。
+- **V0 结论**：2026-11-20 在本机实测，NetworkManager 在 physical 里 4 秒内重连 Wi-Fi，通过。有线网卡使用同一套移动和回滚路径，热插拔由运行时 udev 规则处理。
 
 ## 10. 实施顺序与验收
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -14,14 +15,12 @@ import (
 
 const (
 	domainsFile = "/var/lib/kerntun/accelerated-domains.china.conf"
-	cnResolver  = "223.5.5.5:53"
-	tunResolver = serverInner + ":53"
 	dnsTimeout  = 5 * time.Second
 )
 
 // startDNS answers on kt0's own address, each query in its own goroutine, and
-// forwards it unchanged to the CN resolver for listed domains and to the
-// server's resolver through the tunnel for everything else.
+// forwards it unchanged to cn_dns for listed domains and to dns, through the
+// tunnel, for everything else.
 func startDNS(cfg *ClientConfig) error {
 	lines, err := readLines(domainsFile)
 	if err != nil {
@@ -36,6 +35,7 @@ func startDNS(cfg *ClientConfig) error {
 		}
 		domains[domain] = true
 	}
+	cn, tun := netip.AddrPortFrom(cfg.CNDNS, 53).String(), netip.AddrPortFrom(cfg.DNS, 53).String()
 	addr := net.JoinHostPort(cfg.Address.String(), "53")
 	pc, err := net.ListenPacket("udp", addr)
 	if err != nil {
@@ -58,10 +58,10 @@ func startDNS(cfg *ClientConfig) error {
 			log.Print(err)
 			return nil
 		}
-		upstream := tunResolver
+		upstream := tun
 		for name := strings.TrimSuffix(strings.ToLower(question.Name.String()), "."); name != ""; {
 			if domains[name] {
-				upstream = cnResolver
+				upstream = cn
 				break
 			}
 			_, name, _ = strings.Cut(name, ".")

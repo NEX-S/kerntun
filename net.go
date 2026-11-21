@@ -62,7 +62,7 @@ func setupClient(cfg *ClientConfig) (int, error) {
 	// Private ranges and the server itself (SSH to it must survive a tunnel restart),
 	// plus china.txt in smart mode.
 	direct := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", cfg.Server.String() + "/32"}
-	dns := serverInner
+	dns := cfg.DNS.String()
 	if cfg.Mode == "smart" {
 		china, err := readLines(chinaFile)
 		if err != nil {
@@ -90,10 +90,12 @@ func setupClient(cfg *ClientConfig) (int, error) {
 		"ip -n physical addr replace 10.98.0.1/30 dev kv1",
 		"ip -n physical link set kv1 up",
 		"ip route flush proto 98",
-		"tc qdisc replace dev kt0 root cake bandwidth "+shape+" overhead 54",
 		"ip netns exec physical sysctl -w net.ipv4.ip_forward=1",
 		"resolvectl dns kt0 "+dns, "resolvectl domain kt0 ~.", "resolvectl llmnr kt0 no", "resolvectl mdns kt0 no")
 	if err != nil {
+		return 0, err
+	}
+	if err := cake("kt0", cfg.Up); err != nil {
 		return 0, err
 	}
 
@@ -145,7 +147,12 @@ func inPhysical[T any](f func() (T, error)) (v T, err error) {
 	return v, err
 }
 
-func setupServer(cfg *ServerConfig) error {
+func cake(dev string, mbit int) error {
+	return sh(fmt.Sprintf("tc qdisc replace dev %s root cake bandwidth %dmbit overhead 54", dev, mbit))
+}
+
+// setupServer makes a kt device per client; its cake is set per session, from the client's rate.
+func setupServer(cfg *ServerConfig, peers []peer) error {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return err
@@ -157,18 +164,21 @@ func setupServer(cfg *ServerConfig) error {
 			}
 		}
 	}
-	for _, c := range cfg.Clients {
-		dev := "kt-" + c.Name
-		err := sh("ip link add "+dev+" type kerntun",
-			"sysctl -w net.ipv6.conf."+dev+".disable_ipv6=1",
-			"ip addr add "+serverInner+"/32 peer "+c.Address.String()+"/32 dev "+dev,
-			"ip link set "+dev+" mtu 1280 up",
-			"tc qdisc replace dev "+dev+" root cake bandwidth "+shape+" overhead 54")
+	for _, p := range peers {
+		err := sh("ip link add "+p.dev+" type kerntun",
+			"sysctl -w net.ipv6.conf."+p.dev+".disable_ipv6=1",
+			"ip addr add "+serverInner+"/32 peer "+p.address.String()+"/32 dev "+p.dev,
+			"ip link set "+p.dev+" mtu 1280 up")
 		if err != nil {
 			return err
 		}
 	}
 	if err := sh("sysctl -w net.ipv4.ip_forward=1"); err != nil {
+		return err
+	}
+	// The server's configured bandwidth is its total egress; each client's own
+	// down rate is still capped separately on its kt device during authentication.
+	if err := cake(cfg.WAN, cfg.Bandwidth); err != nil {
 		return err
 	}
 	return run(fmt.Sprintf(`destroy table inet kerntun
