@@ -106,7 +106,8 @@ func setupClient(cfg *ClientConfig) (int, error) {
 	if err := run(routes.String(), "ip -batch -"); err != nil {
 		return 0, err
 	}
-	nft := fmt.Sprintf(`destroy table inet kerntun
+	nft := fmt.Sprintf(`add table inet kerntun
+delete table inet kerntun
 table inet kerntun {
   set direct4 { type ipv4_addr; flags interval; elements = { %s } }
   chain input { type filter hook input priority 0;
@@ -181,7 +182,8 @@ func setupServer(cfg *ServerConfig, peers []peer) error {
 	if err := cake(cfg.WAN, cfg.Bandwidth); err != nil {
 		return err
 	}
-	return run(fmt.Sprintf(`destroy table inet kerntun
+	return run(fmt.Sprintf(`add table inet kerntun
+delete table inet kerntun
 table inet kerntun {
   chain input { type filter hook input priority 0;
     iifname "kt-*" ip daddr 10.99.0.1 meta l4proto { udp, tcp } th dport 53 accept

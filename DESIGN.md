@@ -350,7 +350,7 @@ R 来自配置：客户端的 `up`/`down` 分别是本线的上行/下行速率�
 **重启：**
 - 启动步骤全部幂等：
   - kt0、veth 已存在就沿用；地址用 `ip addr replace`；
-  - 每份 nft 脚本第一行都是 `destroy table inet kerntun`，与新表在同一个事务里原子替换；
+  - 每份 nft 脚本先 `add table inet kerntun`、`delete table inet kerntun`，再定义新表，三步在同一个事务里原子替换（Debian 12 的 nftables 1.0.6 没有 `destroy`）；
   - 直连路由先 `ip route flush proto 98` 再装。
 - 旧进程死后，它的 quic-go 不再保活，服务端约 30 秒后会因空闲超时删除对应会话。新进程在这之前就能建好新会话，并 `DEV_SET`，再把 `DEV_GET` 里列出的其他会话全部删掉。
 - 所以客户端重启（包括每周更新名单那一次）只会让隧道停顿几秒，不会断开。
@@ -372,9 +372,10 @@ sysctl -w net.ipv4.ip_forward=1
 ```
 服务端的 `bandwidth` 在 WAN 上挂一个总出口 cake；每次客户端认证时，再按它的 `down` 在对应 kt 设备上挂 cake，取两者较小值。
 
-`nft -f`（第一行先删旧表，与新表在同一个事务里原子替换）：
+`nft -f`（先用 add/delete 删旧表，再定义新表，同一个事务里原子替换）：
 ```
-destroy table inet kerntun
+add table inet kerntun
+delete table inet kerntun
 table inet kerntun {
   chain input { type filter hook input priority 0;
     iifname "kt-*" ip daddr 10.99.0.1 meta l4proto { udp, tcp } th dport 53 accept   # unbound，§7
@@ -481,7 +482,8 @@ ip route add <直连前缀> via 10.98.0.1 dev kv0 proto 98         # 装进 main
 
 **physical 里**（`ip netns exec physical nft -f`，并开启 `net.ipv4.ip_forward=1`）：
 ```
-destroy table inet kerntun
+add table inet kerntun
+delete table inet kerntun
 table inet kerntun {
   set direct4 { type ipv4_addr; flags interval; elements = { <直连前缀> } }
   chain input { type filter hook input priority 0;
