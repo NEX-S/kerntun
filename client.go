@@ -77,10 +77,11 @@ func runClient(path string) error {
 	if err := c.promote(c.connectAny(transportUDP)); err != nil {
 		return err
 	}
-	for ; ; time.Sleep(time.Second) {
+	for {
 		if err := c.tick(); err != nil {
 			return err
 		}
+		time.Sleep(time.Second)
 	}
 }
 

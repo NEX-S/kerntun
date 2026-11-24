@@ -3,8 +3,10 @@
 # DOWN/UP is this line's speed in Mbit/s, e.g. 300/30 (100 alone means 100/100). Registers this
 # machine with the server set up by deploy.sh as NAME (default: the hostname) at ADDRESS (default:
 # the next free 10.99.0.x), then installs the server's kerntun and module, kerntun-up, the China
-# lists and /etc/kerntun/client.toml. Start it with `sudo kerntun-up`. Re-run it to upgrade or
-# change the speed: the address, the PSK and the mode, cn_dns and dns in client.toml are kept.
+# lists, /etc/kerntun/client.toml, persistent systemd/D-Bus control and a per-user GNOME Shell
+# extension. Start it with `sudo kerntun-up`; optionally enable boot startup with
+# `sudo systemctl enable kerntun-up`. Re-run it to upgrade or change the speed: the address, PSK,
+# mode, cn_dns and dns in client.toml, and the existing boot enablement are kept.
 set -euo pipefail
 port=22
 while [ $# -gt 0 ]; do
@@ -61,6 +63,14 @@ vps tar -C /usr/src/kerntun-1 -cf - . | sudo tar -C /usr/src/kerntun-1 -xf -
 sudo dkms add kerntun/1 >/dev/null && sudo dkms install kerntun/1 >/dev/null
 sudo install -m 0755 "$tmp/kerntun" /usr/local/bin/kerntun
 sudo install -m 0755 up.sh /usr/local/sbin/kerntun-up
+sudo install -m 0644 -t /etc/systemd/system systemd/*.service
+sudo install -D -m 0644 dbus/io.github.nex_s.kerntun.service /usr/local/share/dbus-1/system-services/io.github.nex_s.kerntun.service
+sudo install -D -m 0644 dbus/io.github.nex_s.kerntun.conf /etc/dbus-1/system.d/io.github.nex_s.kerntun.conf
+sudo install -D -m 0644 polkit/io.github.nex_s.kerntun.policy /usr/share/polkit-1/actions/io.github.nex_s.kerntun.policy
+sudo systemctl daemon-reload
+sudo systemctl reload dbus
+gnome-extensions pack --force --out-dir "$tmp" --extra-source=icons extension
+gnome-extensions install --force "$tmp/kerntun@nex-s.github.io.shell-extension.zip"
 # Fetched by the VPS: GitHub is often unreachable from here before the tunnel is up.
 for url in https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/accelerated-domains.china.conf \
 	https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt; do

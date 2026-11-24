@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//Standards//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<policyconfig>
+  <vendor>kerntun</vendor>
+  <vendor_url>https://github.com/NEX-S/kerntun</vendor_url>
+  <action id="io.github.nex_s.kerntun.control">
+    <description>Control kerntun</description>
+    <message>Authentication is required to control kerntun</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

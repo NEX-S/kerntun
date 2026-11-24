@@ -1,0 +1,8 @@
+{
+  "uuid": "kerntun@nex-s.github.io",
+  "name": "Kerntun",
+  "description": "控制 kerntun 系统隧道",
+  "shell-version": ["50"],
+  "version": 1,
+  "url": "https://github.com/NEX-S/kerntun"
+}

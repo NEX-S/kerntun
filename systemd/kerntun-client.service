@@ -1,0 +1,9 @@
+[Unit]
+Description=kerntun client
+ConditionPathExists=/run/netns/physical
+PartOf=kerntun-up.service
+
+[Service]
+ExecStart=/usr/local/bin/kerntun client /etc/kerntun/client.toml
+Restart=on-failure
+RestartSec=2s

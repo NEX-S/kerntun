@@ -56,12 +56,13 @@ func TestHandshake(t *testing.T) {
 		got <- keys
 	})
 	tlsConf := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	quicTLSConf := tlsConf.Clone()
 	tcp, err := net.Listen("tcp", "127.0.0.1:0")
 	must(err)
 	go (&http.Server{Handler: handler, TLSConfig: tlsConf}).ServeTLS(tcp, "", "")
 	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	must(err)
-	go (&http3.Server{Handler: handler, TLSConfig: tlsConf.Clone()}).Serve(udp)
+	go (&http3.Server{Handler: handler, TLSConfig: quicTLSConf}).Serve(udp)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

@@ -12,6 +12,7 @@
 - 两种模式：全局（physical netns，标准私网段直连）和智能（再加 CN 直连）。
 - DNS（§7）。
 - 服务端转发与 NAT。
+- 可选开机自启、polkit 授权的系统 D-Bus 控制，以及 GNOME Shell Quick Settings 扩展。
 
 **只支持 IPv4**：内层和外层都是。VPS 没有 IPv6，客户端主 ns 也不给 IPv6；等 VPS 有了 IPv6 再加。
 
@@ -397,9 +398,11 @@ table inet kerntun {
 
 ### 6.2 客户端：physical netns（`kerntun-up`）
 
-整个布局由 `kerntun-up`（仓库里的 `up.sh`）在运行时建立，全部写在 `/run`：`kerntun-up down` 或重启都回到原来的网络。
+整个布局由 `kerntun-up`（仓库里的 `up.sh`）在运行时建立，全部写在 `/run`。`kerntun-up.service` 统一拥有布局、NetworkManager 和客户端的生命周期；未 enable 时，`down` 或重启都回到原来的网络。`systemctl enable kerntun-up` 后开机自动执行同样的启动和自检，但服务启动前、启动失败回滚后仍是普通直连，不是从开机第一包起 fail-closed。
 
-**`sudo kerntun-up` 依次：**
+`kerntun-up` 命令只是这个持久单元的 CLI 前端；单元用 `--service` 直接执行脚本主体。手工启动时的一次性 `KEEP` 经 `/run/kerntun-up.env` 传入，D-Bus 和开机启动不继承。启动或停止留下残缺状态时，以 `/run/kerntun-routes` 和客户端实际状态判断，重试会完成回滚，不会只凭 netns 存在就报“已启动”。
+
+**`sudo kerntun-up` 的服务执行路径依次：**
 1. 找出所有有物理设备的网卡（有线和 Wi-Fi），记下它们上面不归 NM 管的路由（`/run/kerntun-routes`）：离开 init 时内核会删掉它们，`down` 时恢复。
 2. `modprobe kerntun`，`ip netns add physical`。
 3. 在 `/run/systemd/system` 给 NetworkManager 和 wpa_supplicant 写 drop-in：`NetworkNamespacePath=/run/netns/physical`；NM 另加 `ReadOnlyPaths=/sys`，让它进入不用 udev 的模式（V0 验证）。
@@ -423,10 +426,10 @@ enabled=false
 ```
    `dns=default` 不能省：本机 `/etc/resolv.conf` 指向 resolved 的 stub，NM 会自动选 `dns=systemd-resolved`，按 ifindex 把 ISP 的 DNS 推给 init 里的 resolved；现在只是碰巧 init 里没有同号的接口才失败。
 5. 停掉 NM 和 wpa_supplicant，把有线网卡直接移入 physical，把 Wi-Fi 的整个 phy 移入 physical，再启动 NM，它和 wpa_supplicant 都跑在 physical 里。运行中新插入的网卡由 `/run/udev/rules.d/90-kerntun.rules` 自动移入。
-6. physical 里 ping 通配置的 `cn_dns` 后，以临时单元 `kerntun-client` 启动 `kerntun client /etc/kerntun/client.toml`。
+6. physical 里 ping 通配置的 `cn_dns` 后，通过持久单元 `kerntun-client` 启动 `kerntun client /etc/kerntun/client.toml`；它只在失败时自动重启，不随开机独立 enable。
 7. 自检：国内站直连、国外站走隧道；设置了 `KEEP=主机:端口` 时再检查它可达。任一步失败都执行 `down`。
 
-脚本以临时 systemd 单元重新执行自己，网络切换让终端或 SSH 掉线也不会中断它。有线网卡和 Wi-Fi 都处理；没有物理网卡时启动会失败并回滚。
+脚本在 systemd 服务进程里执行，网络切换让终端或 SSH 掉线也不会中断它。单元不声明对 NetworkManager 的 Wants/After：ExecStop 最后要启动 NM，声明依赖会让两个 systemd job 互相等待。启停超时分别放宽到 120 和 90 秒，覆盖脚本自身的等待。有线网卡和 Wi-Fi 都处理；没有物理网卡时启动会失败并回滚。
 
 **全局模式另需的一次性系统设置（手动）：**
 - 删掉 `/etc/chrony.conf` 的 `sourcedir /run/chrony-dhcp`。
@@ -543,17 +546,29 @@ resolvectl mdns kt0 no
   - 未命中（全部境外域名，以及名单没收录的域名）→ 转发到配置的 `dns:53`（默认 `10.99.0.1`），经隧道到 VPS 上的 unbound，再由它用 DoT 发出。境外域名从不以明文离开本机，也从不经过国内解析器。
 - **转发**：原样转发字节，保留 ID、EDNS 和 TC 位；TCP 查询用 TCP 转发；上游出错就回 SERVFAIL（把查询的 QR 置位、RCODE 设为 2 原样返回）；不缓存，不交叉回退。
 - **名单**：felixonmars 的 `accelerated-domains.china.conf`，从 `server=/域名/…` 行里取出域名。
-- **切换模式时**：改 kt0 的 DNS 地址，再执行 `resolvectl flush-caches`。
+- **切换模式时**：D-Bus 的 `SetMode` 原子更新 TOML 后只重启 `kerntun-client`，不拆 physical、不动 NetworkManager，也不主动换隧道会话。`setupClient` 重建直连路由/nft 和 DNS 地址，并执行 `resolvectl flush-caches`。进程重启会中断几秒，不是无感切换；停止时调用只改配置。
 
 **数据更新**（只有智能模式需要）：
 - 文件：`accelerated-domains.china.conf`（域名）和 china-operator-ip 的 `china.txt`（v4 前缀），放在 `/var/lib/kerntun/`。
 - 更新方式：重跑 `install.sh`。它让 VPS 下载这两个文件再经 SSH 取回（隧道建立前家宽常常连不上 GitHub），然后 `sudo kerntun-up down && sudo kerntun-up` 生效。
 - 守护进程启动时读入这两个文件，生成直连路由、physical 里的 nft 集合和名单 map。文件缺失或损坏就直接报错退出。
 
+### 7.1 桌面控制
+
+`kerntun control /etc/kerntun/client.toml` 是按需 D-Bus 激活的 root 控制服务，总线名和接口均为 `io.github.nex_s.kerntun`，对象路径 `/io/github/nex_s/kerntun`：
+- `SetEnabled(bool)` 立即返回，后台串行执行 `kerntun-up.service` 的 start/stop；长任务不因调用方退出而取消。
+- `SetMode(string)` 只接受 smart/global，原子替换配置中的 mode 行并保留 0600 权限；运行中只重启客户端。
+- 只读属性 `State`、`Mode`、`LastError`。状态为 off/starting/on/stopping/error：systemd 每次对 `kerntun-up.service` 或 `kerntun-client.service` 发出 `PropertiesChanged`，就按两个单元的 ActiveState 校准一次（同一突发合并为一次），因此 CLI、开机启动和 D-Bus 看到同一状态，平时没有轮询，也没有周期性进程。on 只在启动自检完成且客户端 active 时出现。总线连接断开时进程退出，由 systemd 重启后重新持有名称。
+- 修改操作都用 polkit 的 `system-bus-name` subject 做 `CheckAuthorization`，action 为 `io.github.nex_s.kerntun.control`；活动本地用户允许，any/inactive 拒绝。D-Bus policy 只允许 root 拥有名称，不暴露 PSK、pin 或任意命令执行。
+
+`extension/` 是 GNOME Shell 50 的 Quick Settings 扩展 `kerntun@nex-s.github.io`：顶栏常驻的盾形图标、一个 Kerntun 开关、智能/全局两个菜单项和状态副标题。它用异步 Gio.DBusProxy 订阅属性，不执行 systemctl、不读日志、不修改配置；没有偏好设置、统计或 NetworkManager 插件。
+
+图标用 `Gio.FileIcon` 加载扩展内 `icons/` 下带 `-symbolic` 后缀的 SVG，同一个盾形按状态变化：智能是空心、全局是实心、关闭和过渡中把空心盾调暗（opacity 110）、错误保持原亮度。Shell 加载 symbolic SVG 时会给所有 `path` 强制 `fill: 前景色 !important`，所以空心必须写成 `fill-rule="evenodd"` 的环形路径；用 `stroke` 画的线框会被填成实心。
+
 ## 8. 用户态程序
 
 ```
-main.go       kerntun client|server CONFIG
+main.go       kerntun client|server|control CONFIG
 config.go     TOML 配置、地址与速率定义
 handshake.go  PSK/HKDF 派生、认证 cookie、钉扎与客户端的 CurveID 检查
 kernel.go     genetlink：SESSION_NEW / SESSION_DEL / DEV_SET / DEV_GET；TCP 交接前的 socket 选项
@@ -562,7 +577,11 @@ server.go     443 上的 H3 与 HTTPS 监听、处理函数（认证 → 会话�
 client.go     连接、交接、每秒循环（§5）
 net.go        kt 设备、cake、路由、veth 直连旁路、physical 与服务端的 nft、resolvectl、inPhysical
 dns.go        智能模式的按名单转发器（§7）
+control.go    系统 D-Bus、polkit、模式持久化和 systemd 状态同步（§7.1）
 up.sh         客户端启停，装为 kerntun-up（§6.2）
+systemd/      kerntun-up、kerntun-client、kerntun-control 单元
+dbus/         D-Bus 激活与访问策略；polkit/ 是授权 action
+extension/    GNOME Shell Quick Settings 扩展（§7.1）
 deploy.sh     服务端一键部署（§9）
 install.sh    客户端注册与一键安装（§9）
 test/vm.sh    在 virtme-ng 启动的一次性 VM 里以 root 运行脚本
@@ -571,7 +590,7 @@ test/e2e.sh   单个 VM 里的完整拓扑端到端测试（§10）
 
 **依赖：**
 - 保留：quic-go（含 http3）、BurntSushi/toml、golang.org/x/sys。
-- 新增：mdlayher/genetlink、golang.org/x/net/dns/dnsmessage（x/net 已经是 quic-go 的间接依赖）。
+- 新增：godbus/dbus/v5（D-Bus 与 polkit）；mdlayher/genetlink、golang.org/x/net/dns/dnsmessage（x/net 已经是 quic-go 的间接依赖）。
 - 其余用标准库：`crypto/hkdf`、`crypto/hmac`、`crypto/tls`、`net/http`。
 - 网络设置继续 exec `ip`、`tc`、`nft`：nft 用整表脚本 `nft -f -` 原子替换，规则一眼可读。
 
@@ -612,8 +631,9 @@ bandwidth = 100                 # 服务端总出口 Mbit/s
   - **安装内容**：DKMS 模块、unbound（DoT 转发）、snap 版 certbot、诱饵站点 `/srv/www`、`/etc/kerntun/server.toml` 和 `kerntun.service`。证书和 `clients/` 中已注册的设备在重跑时保留。
 - **客户端一键安装**：在每台 Fedora 客户端运行 `./install.sh root@VPS_IP [-p 端口] 下行/上行 [内网地址] [名字]`，例如 `./install.sh root@203.0.113.10 -p2222 300/30`。只给 `100` 表示上下行都为 100。
   - 不给地址时自动分配下一个空闲的 `10.99.0.x`；不给名字时用本机 hostname。服务端以 `clients/<地址>.toml` 注册 PSK，重跑同一台不会换地址或 PSK。
-  - 安装 DKMS 模块、服务端编译好的 `/usr/local/bin/kerntun`、`/usr/local/sbin/kerntun-up`、两份名单和 `/etc/kerntun/client.toml`。`mode`、`cn_dns`、`dns` 在重跑时保留。
-  - 安装后启动：`sudo kerntun-up`；停止：`sudo kerntun-up down`。修改 TOML 后重启客户端即可。
+  - 安装 DKMS 模块、服务端编译好的 `/usr/local/bin/kerntun`、`/usr/local/sbin/kerntun-up`、持久 systemd 单元、D-Bus/polkit 资源、两份名单和 `/etc/kerntun/client.toml`。`mode`、`cn_dns`、`dns` 和已有 enablement 在重跑时保留。
+  - 同时以当前用户安装 GNOME 扩展，不用 sudo，不改 enabled-extensions；首次安装若 Shell 尚未扫描到它，需要重新登录。不要替换或重启正在使用的 Shell。
+  - 安装后启动：`sudo kerntun-up`；停止：`sudo kerntun-up down`。开机自启：`sudo systemctl enable kerntun-up`；取消用 `disable`。模式和启停也可由 Quick Settings 操作。
 - **多设备**：每台设备独立运行 `install.sh`，使用独立地址和 PSK；服务端为每台设备建立 `kt-<地址最后一段>`。服务端 `bandwidth` 是 WAN 总出口上限，客户端 `down` 是单设备下行上限，`up` 是该设备上行上限。
 - **VPN 开着时重跑**：服务器地址始终直连，SSH 不经隧道；客户端随后自动重连。
 - **有域名时**：把服务端证书路径换成域名证书，客户端 `sni` 填域名；客户端仍只认钉住的公钥。

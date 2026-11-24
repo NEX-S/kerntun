@@ -45,17 +45,18 @@ func ifindex(name string) (int, error) {
 
 // readLines returns the non-empty, non-# lines of a file; the upstream domain
 // list keeps disabled entries as # comments.
-func readLines(path string) (lines []string, err error) {
+func readLines(path string) ([]string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
+	var lines []string
 	for l := range strings.Lines(string(b)) {
 		if l = strings.TrimSpace(l); l != "" && l[0] != '#' {
 			lines = append(lines, l)
 		}
 	}
-	return lines, err
+	return lines, nil
 }
 
 func setupClient(cfg *ClientConfig) (int, error) {
@@ -91,7 +92,8 @@ func setupClient(cfg *ClientConfig) (int, error) {
 		"ip -n physical link set kv1 up",
 		"ip route flush proto 98",
 		"ip netns exec physical sysctl -w net.ipv4.ip_forward=1",
-		"resolvectl dns kt0 "+dns, "resolvectl domain kt0 ~.", "resolvectl llmnr kt0 no", "resolvectl mdns kt0 no")
+		"resolvectl dns kt0 "+dns, "resolvectl domain kt0 ~.", "resolvectl llmnr kt0 no", "resolvectl mdns kt0 no",
+		"resolvectl flush-caches")
 	if err != nil {
 		return 0, err
 	}
