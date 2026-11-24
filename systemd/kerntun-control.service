@@ -1,9 +1,0 @@
-[Unit]
-Description=kerntun desktop control
-
-[Service]
-Type=dbus
-BusName=io.github.nex_s.kerntun
-ExecStart=/usr/local/bin/kerntun control /etc/kerntun/client.toml
-Restart=on-failure
-RestartSec=2s

@@ -10,7 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -66,15 +69,28 @@ func runClient(path string) error {
 	if c.ifindex, err = setupClient(cfg); err != nil {
 		return err
 	}
+	// A reload (mode switch) re-applies setupClient and leaves the tunnel alone. It
+	// has its own goroutine so that it applies at once, also while the loop below
+	// is busy reconnecting.
+	reload := make(chan os.Signal, 1)
+	signal.Notify(reload, syscall.SIGHUP)
+	go func() {
+		for range reload {
+			if _, err := setupClient(cfg); err != nil {
+				log.Fatal(err)
+			}
+		}
+	}()
 	if c.k, err = openKernel(); err != nil {
 		return err
 	}
-	if cfg.Mode == "smart" {
-		if err := startDNS(cfg); err != nil {
-			return err
-		}
+	if err := startDNS(cfg); err != nil {
+		return err
 	}
 	if err := c.promote(c.connectAny(transportUDP)); err != nil {
+		return err
+	}
+	if err := ready(); err != nil {
 		return err
 	}
 	for {
@@ -83,6 +99,21 @@ func runClient(path string) error {
 		}
 		time.Sleep(time.Second)
 	}
+}
+
+// ready tells systemd that the tunnel is up; kerntun-client.service is Type=notify.
+func ready() error {
+	addr := os.Getenv("NOTIFY_SOCKET")
+	if addr == "" {
+		return nil // not started by systemd
+	}
+	c, err := net.Dial("unixgram", addr)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	_, err = c.Write([]byte("READY=1"))
+	return err
 }
 
 func (c *client) tick() error {

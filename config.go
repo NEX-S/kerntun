@@ -2,17 +2,13 @@ package main
 
 import "net/netip"
 
-// The server end of every tunnel is serverInner (also where unbound listens);
-// each client has its own address. Each side shapes what it sends to the rate of
-// the line it sends to: cake on the kt device, and the TCP transport paces its
-// outer socket slightly faster so the queue stays in cake.
+// serverInner is the server end of every tunnel, where unbound also listens.
 const (
 	serverInner = "10.99.0.1"
 	port        = 443
 )
 
 type ClientConfig struct {
-	Mode    string     `toml:"mode"` // "global" or "smart"
 	Server  netip.Addr `toml:"server"`
 	SNI     string     `toml:"sni"` // empty: connect by IP, no SNI
 	Pin     string     `toml:"pin"` // base64 SHA-256 of the server's SubjectPublicKeyInfo

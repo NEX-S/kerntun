@@ -20,7 +20,8 @@ const (
 
 // startDNS answers on kt0's own address, each query in its own goroutine, and
 // forwards it unchanged to cn_dns for listed domains and to dns, through the
-// tunnel, for everything else.
+// tunnel, for everything else. Only smart mode points resolved at it; it runs in
+// both modes so that a reload can switch between them.
 func startDNS(cfg *ClientConfig) error {
 	lines, err := readLines(domainsFile)
 	if err != nil {

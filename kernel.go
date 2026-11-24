@@ -197,7 +197,7 @@ func installTCP(k *kernel, ifindex int, conn *net.TCPConn, keys *sessionKeys, tx
 	tx, rx = tx*125000, rx*125000 // bytes per second
 	err = withFD(conn, func(fd int) error {
 		for _, o := range []struct{ level, opt, val int }{
-			{unix.SOL_SOCKET, unix.SO_MAX_PACING_RATE, tx * 105 / 100},
+			{unix.SOL_SOCKET, unix.SO_MAX_PACING_RATE, tx * 105 / 100}, // above cake's rate: the queue stays in cake
 			{unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, tx * 2 * 300 / 1000},
 			{unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, rx * 2 * 300 / 1000},
 			{unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, 128 << 10},

@@ -1,0 +1,6 @@
+// The active local user may turn kerntun on and off and switch its mode, as the GNOME extension does.
+polkit.addRule(function (action, subject) {
+	if (action.id == "org.freedesktop.systemd1.manage-units" && subject.local && subject.active &&
+	    /^kerntun-(up|mode@smart|mode@global)\.service$/.test(action.lookup("unit")))
+		return polkit.Result.YES;
+});

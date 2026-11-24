@@ -1,9 +1,12 @@
 [Unit]
 Description=kerntun client
-ConditionPathExists=/run/netns/physical
 PartOf=kerntun-up.service
 
 [Service]
+# Ready once the first tunnel session is up; a reload re-applies the mode and keeps the tunnel.
+Type=notify
 ExecStart=/usr/local/bin/kerntun client /etc/kerntun/client.toml
+ExecReload=kill -HUP $MAINPID
+TimeoutStartSec=30s
 Restart=on-failure
 RestartSec=2s

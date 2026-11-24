@@ -79,7 +79,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-ExecStartPre=/usr/sbin/modprobe kerntun
+ExecStartPre=modprobe kerntun
 ExecStart=/usr/local/bin/kerntun server /etc/kerntun/server.toml
 # Unloading drops the tunnels with the process, and the next start loads the module just installed.
 ExecStopPost=-modprobe -r kerntun
@@ -97,6 +97,7 @@ server:
 forward-zone:
   name: "."
   forward-tls-upstream: yes
+  # Without the #name, unbound does not check the upstream's certificate name.
   forward-addr: 1.1.1.1@853#cloudflare-dns.com
   forward-addr: 8.8.8.8@853#dns.google
 CONF

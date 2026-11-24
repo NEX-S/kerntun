@@ -7,146 +7,107 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
-const BUS_NAME = 'io.github.nex_s.kerntun';
-const BUS_PATH = '/io/github/nex_s/kerntun';
+const CHOICES = {global: '全局', smart: '智能', off: '关闭'};
+const MODE_FILE = '/var/lib/kerntun/mode';
+const UP = 'kerntun-up.service';
+// kerntun-up.service and kerntun-client.service
+const UNITS = ['kerntun_2dup_2eservice', 'kerntun_2dclient_2eservice'];
 
-const KerntunToggle = GObject.registerClass({
-    GTypeName: 'KerntunToggle',
-}, class KerntunToggle extends QuickMenuToggle {
+// The tunnel's state from the ActiveState of the two units. The client only counts while
+// kerntun-up is active: a failure it left behind is cleared by its next start.
+function tunnelState(up, client) {
+    if (up === 'active')
+        return {active: 'on', reloading: 'on', activating: 'starting', deactivating: 'starting'}[client] ?? 'error';
+    return {inactive: 'off', activating: 'starting', deactivating: 'stopping'}[up] ?? 'error';
+}
+
+const KerntunToggle = GObject.registerClass(
+class KerntunToggle extends QuickMenuToggle {
     _init(icons, panelIcon) {
-        super._init({
-            title: 'Kerntun',
-            subtitle: '正在连接控制服务…',
-            gicon: icons.smart,
-            toggleMode: true,
-            menuEnabled: true,
-        });
-        this.menu.setHeader(icons.smart, 'Kerntun', '系统隧道');
-
+        super._init({title: 'Kerntun', gicon: icons.off, toggleMode: true, menuEnabled: true});
+        this.menu.setHeader(icons.global, 'Kerntun', '系统隧道');
         this._icons = icons;
         this._panelIcon = panelIcon;
         this._cancellable = new Gio.Cancellable();
-        this._proxy = null;
+        this._units = [];
 
-        this._smartItem = new PopupMenu.PopupMenuItem('智能模式');
-        this._globalItem = new PopupMenu.PopupMenuItem('全局模式');
-        this.menu.addMenuItem(this._smartItem);
-        this.menu.addMenuItem(this._globalItem);
-        this._smartItem.connect('activate', () => this._setMode('smart'));
-        this._globalItem.connect('activate', () => this._setMode('global'));
-        this.connect('clicked', () => this._setEnabled(this.checked));
+        this._items = {};
+        for (const [choice, label] of Object.entries(CHOICES)) {
+            this._items[choice] = new PopupMenu.PopupMenuItem(label);
+            // kerntun-mode@ writes the mode, then pulls in kerntun-up.
+            this._items[choice].connect('activate', () => choice === 'off'
+                ? this._off() : this._systemd('StartUnit', `kerntun-mode@${choice}.service`, 'replace'));
+            this.menu.addMenuItem(this._items[choice]);
+        }
+        this.connect('clicked', () => this.checked ? this._systemd('StartUnit', UP, 'replace') : this._off());
 
-        this._initProxy();
+        this._modeFile = Gio.File.new_for_path(MODE_FILE);
+        this._modeMonitor = this._modeFile.monitor_file(Gio.FileMonitorFlags.NONE, null);
+        this._modeMonitor.connect('changed', () => this._sync());
+        this._watchUnits();
     }
 
-    async _initProxy() {
+    async _watchUnits() {
         try {
-            const proxy = await Gio.DBusProxy.new(
-                Gio.DBus.system,
-                Gio.DBusProxyFlags.NONE,
-                null,
-                BUS_NAME,
-                BUS_PATH,
-                BUS_NAME,
-                this._cancellable
-            );
-            if (this._cancellable.is_cancelled())
-                return;
-            this._proxy = proxy;
-            this._proxy.connectObject(
-                'g-properties-changed', () => this._sync(),
-                'notify::g-name-owner', () => this._sync(),
-                this
-            );
+            this._units = await Promise.all(UNITS.map(unit => Gio.DBusProxy.new(
+                Gio.DBus.system, Gio.DBusProxyFlags.NONE, null, 'org.freedesktop.systemd1',
+                `/org/freedesktop/systemd1/unit/${unit}`, 'org.freedesktop.systemd1.Unit', this._cancellable)));
         } catch (e) {
             if (!this._cancellable.is_cancelled())
-                logError(e, 'Kerntun: cannot connect to the control service');
+                logError(e, 'Kerntun: cannot watch systemd');
+            return;
         }
+        for (const unit of this._units)
+            unit.connectObject('g-properties-changed', () => this._sync(), this);
         this._sync();
-    }
-
-    _property(name) {
-        return this._proxy?.get_cached_property(name)?.deepUnpack() ?? null;
-    }
-
-    _controllable() {
-        if (!this._proxy?.g_name_owner)
-            return false;
-        return ['on', 'off', 'error'].includes(this._property('State'));
     }
 
     _sync() {
-        if (this._cancellable.is_cancelled())
+        if (this._units.length === 0 || this._cancellable.is_cancelled())
             return;
-        const state = this._property('State');
-        const mode = this._property('Mode');
-        const lastError = this._property('LastError');
-        const modeName = mode === 'global' ? '全局模式' : '智能模式';
-        const subtitles = {
-            on: `已连接 · ${modeName}`,
-            off: `已停止 · ${modeName}`,
+        const state = tunnelState(...this._units.map(u => u.get_cached_property('ActiveState')?.unpack()));
+        const mode = new TextDecoder().decode(this._modeFile.load_contents(null)[1]).trim();
+        // What the tunnel is or is heading for; nothing after a failure.
+        const target = {on: mode, starting: mode, off: 'off', stopping: 'off'}[state];
+        const settled = state !== 'starting' && state !== 'stopping';
+        this.checked = state === 'on';
+        this.reactive = settled;
+        this.gicon = this._panelIcon.gicon = this._icons[target ?? 'error'];
+        this._panelIcon.opacity = settled ? 255 : 110;
+        this.subtitle = {
+            on: `已连接 · ${CHOICES[mode]}模式`,
+            off: '已关闭',
             starting: '正在启动…',
             stopping: '正在停止…',
-            error: lastError ? `失败：${lastError}` : '运行失败',
-        };
-        this.checked = state === 'on';
-        // Hollow: smart. Filled: global. Dimmed: off or in transition.
-        this.gicon = this._panelIcon.gicon = this._icons[mode] ?? this._icons.smart;
-        this._panelIcon.opacity = state === 'on' || state === 'error' ? 255 : 110;
-        this.subtitle = this._proxy?.g_name_owner
-            ? (subtitles[state] ?? '状态未知')
-            : '控制服务不可用';
-        this.reactive = this._controllable();
-        this._smartItem.setOrnament(mode === 'smart' ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
-        this._globalItem.setOrnament(mode === 'global' ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
-        const canSetMode = this._controllable() && ['on', 'off'].includes(state);
-        this._smartItem.setSensitive(canSetMode && mode !== 'smart');
-        this._globalItem.setSensitive(canSetMode && mode !== 'global');
+            error: '运行失败',
+        }[state];
+        for (const [choice, item] of Object.entries(this._items)) {
+            item.setOrnament(choice === target ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
+            item.setSensitive(settled && choice !== target);
+        }
     }
 
-    async _setEnabled(enabled) {
-        if (!this._controllable()) {
-            this._sync();
-            return;
-        }
-        try {
-            await this._proxy.call(
-                'SetEnabled',
-                new GLib.Variant('(b)', [enabled]),
-                Gio.DBusCallFlags.NONE,
-                -1,
-                this._cancellable
-            );
-        } catch (e) {
-            if (!this._cancellable.is_cancelled())
-                logError(e, 'Kerntun: SetEnabled failed');
-        }
-        this._sync();
+    // Stopping leaves a failed start failed; resetting it shows off again.
+    _off() {
+        this._systemd('StopUnit', UP, 'replace');
+        this._systemd('ResetFailedUnit', UP);
     }
 
-    async _setMode(mode) {
-        if (!this._controllable())
-            return;
+    async _systemd(method, ...args) {
         try {
-            await this._proxy.call(
-                'SetMode',
-                new GLib.Variant('(s)', [mode]),
-                Gio.DBusCallFlags.NONE,
-                -1,
-                this._cancellable
-            );
+            await Gio.DBus.system.call('org.freedesktop.systemd1', '/org/freedesktop/systemd1',
+                'org.freedesktop.systemd1.Manager', method, new GLib.Variant(`(${'s'.repeat(args.length)})`, args),
+                null, Gio.DBusCallFlags.NONE, -1, this._cancellable);
         } catch (e) {
             if (!this._cancellable.is_cancelled())
-                logError(e, 'Kerntun: SetMode failed');
+                logError(e, `Kerntun: ${method} ${args[0]}`);
         }
-        this.menu.close();
         this._sync();
     }
 
     destroy() {
         this._cancellable.cancel();
-        this._proxy?.disconnectObject(this);
-        this._proxy = null;
+        this._modeMonitor.cancel();
         super.destroy();
     }
 });
@@ -154,16 +115,18 @@ const KerntunToggle = GObject.registerClass({
 export default class KerntunExtension extends Extension {
     enable() {
         const dir = this.dir.resolve_relative_path('icons');
-        const icon = name => new Gio.FileIcon({file: dir.get_child(`kerntun-${name}-symbolic.svg`)});
+        const icons = {};
+        for (const name of ['global', 'smart', 'off', 'error'])
+            icons[name] = new Gio.FileIcon({file: dir.get_child(`kerntun-${name}-symbolic.svg`)});
         this._indicator = new SystemIndicator();
-        this._toggle = new KerntunToggle({smart: icon('smart'), global: icon('global')}, this._indicator._addIndicator());
+        this._toggle = new KerntunToggle(icons, this._indicator._addIndicator());
         this._indicator.quickSettingsItems.push(this._toggle);
         Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
     }
 
     disable() {
-        this._toggle?.destroy();
-        this._indicator?.destroy();
+        this._toggle.destroy();
+        this._indicator.destroy();
         this._toggle = this._indicator = null;
     }
 }

@@ -13,7 +13,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const chinaFile = "/var/lib/kerntun/china.txt"
+const (
+	modeFile  = "/var/lib/kerntun/mode" // "smart" or "global"; the desktop user switches it
+	chinaFile = "/var/lib/kerntun/china.txt"
+)
 
 // run executes one command line (split on spaces), feeding it stdin.
 func run(stdin, cmdline string) error {
@@ -59,12 +62,18 @@ func readLines(path string) ([]string, error) {
 	return lines, nil
 }
 
+// setupClient sets up kt0, the direct bypass and DNS for the mode in modeFile. It
+// is idempotent: the client runs it at start and again for each reload.
 func setupClient(cfg *ClientConfig) (int, error) {
+	mode, err := os.ReadFile(modeFile)
+	if err != nil {
+		return 0, err
+	}
 	// Private ranges and the server itself (SSH to it must survive a tunnel restart),
 	// plus china.txt in smart mode.
 	direct := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", cfg.Server.String() + "/32"}
 	dns := cfg.DNS.String()
-	if cfg.Mode == "smart" {
+	if strings.TrimSpace(string(mode)) == "smart" {
 		china, err := readLines(chinaFile)
 		if err != nil {
 			return 0, err
@@ -82,7 +91,7 @@ func setupClient(cfg *ClientConfig) (int, error) {
 	}
 	// No IPv6 inside the tunnel; otherwise kt0 autoconfigures a link-local
 	// address and sends router solicitations into it.
-	err := sh("sysctl -w net.ipv6.conf.kt0.disable_ipv6=1",
+	err = sh("sysctl -w net.ipv6.conf.kt0.disable_ipv6=1",
 		"ip addr replace "+cfg.Address.String()+" peer "+serverInner+" dev kt0",
 		"ip link set kt0 mtu 1280 up",
 		"ip route replace default dev kt0",
@@ -90,7 +99,6 @@ func setupClient(cfg *ClientConfig) (int, error) {
 		"ip link set kv0 up",
 		"ip -n physical addr replace 10.98.0.1/30 dev kv1",
 		"ip -n physical link set kv1 up",
-		"ip route flush proto 98",
 		"ip netns exec physical sysctl -w net.ipv4.ip_forward=1",
 		"resolvectl dns kt0 "+dns, "resolvectl domain kt0 ~.", "resolvectl llmnr kt0 no", "resolvectl mdns kt0 no",
 		"resolvectl flush-caches")
@@ -101,7 +109,9 @@ func setupClient(cfg *ClientConfig) (int, error) {
 		return 0, err
 	}
 
+	// One batch, so that a reload swaps the direct routes without a gap.
 	var routes strings.Builder
+	routes.WriteString("route flush proto 98\n")
 	for _, p := range direct {
 		fmt.Fprintf(&routes, "route replace %s via 10.98.0.1 dev kv0 proto 98\n", p)
 	}
@@ -192,6 +202,7 @@ table inet kerntun {
     iifname "kt-*" drop
   }
   chain forward { type filter hook forward priority 0;
+    # each kt device accepts only its peer's inner address as source
     iifname "kt-*" fib saddr . iif oif missing drop
     iifname "kt-*" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
                               172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } drop

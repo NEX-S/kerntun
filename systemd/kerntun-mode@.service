@@ -1,0 +1,10 @@
+[Unit]
+Description=Switch kerntun to %i mode
+# Choosing a mode also turns kerntun on, after the mode is written.
+Wants=kerntun-up.service
+Before=kerntun-up.service
+
+[Service]
+Type=oneshot
+ExecStart=sh -c 'echo %i >/var/lib/kerntun/mode'
+ExecStart=systemctl try-reload-or-restart kerntun-client.service

@@ -27,8 +27,8 @@ same_as_srv() { # nmap finds the same ports from here as from srv
 	[ -n "$a" ] && [ "$a" = "$(ns srv nmap -n -Pn "$@" 8.8.8.8 | grep -E '^[0-9]+/')" ]
 }
 start_client() {
+	echo "$1" >/var/lib/kerntun/mode
 	cat >"$T/client.toml" <<-EOF
-		mode = "$1"
 		server = "203.0.113.1"
 		pin = "$pin"
 		psk = "$psk"
@@ -42,12 +42,13 @@ start_client() {
 	./kerntun client "$T/client.toml" >"$clog" 2>&1 &
 	client=$!
 	disown
-	wait_for 20 'grep -q "connected over" "$clog"'
 }
 
 # ---- set up ------------------------------------------------------------------------------------
 set -e
 mkdir -p "$T/bin" /var/lib/kerntun "$T/site"
+printf '114.114.114.114/32\n223.5.5.5/32\n' >/var/lib/kerntun/china.txt
+printf '#server=/off.test/114.114.114.114 # disabled upstream entry\nserver=/cn.test/114.114.114.114\n' >/var/lib/kerntun/accelerated-domains.china.conf
 printf '#!/bin/sh\necho "$*" >>%s/resolvectl.log\n' "$T" >"$T/bin/resolvectl"
 chmod +x "$T/bin/resolvectl"
 export PATH=$T/bin:$PATH
@@ -123,7 +124,7 @@ set +e
 
 # ---- global mode ---------------------------------------------------------------------------------
 start_client global
-check "1. client is up over UDP" 'grep -q "connected over udp" "$clog"'
+check "1. client is up over UDP" 'wait_for 20 "grep -q \"connected over udp\" \"\$clog\""'
 check "1. resolvectl pointed kt0 at the tunnel resolver" 'grep -qx "dns kt0 10.99.0.1" "$T/resolvectl.log"'
 ns isp tcpdump -ni to-srv -c2 icmp -w "$T/icmp.pcap" 2>/dev/null &
 sleep 0.5
@@ -142,7 +143,6 @@ check "5. LAN host reachable, sees physical's LAN address" 'from 192.168.50.10 1
 
 # ---- a second client at the same time, in its own pair of netns ---------------------------------
 cat >"$T/c2.toml" <<-EOF
-	mode = "global"
 	server = "203.0.113.1"
 	pin = "$pin"
 	psk = "$psk2"
@@ -214,15 +214,24 @@ check "7. https decoy" 'decoy'
 check "7. http3 decoy" 'decoy --http3-only'
 check "7. http redirects with 301" 'ns physical curl -si http://203.0.113.1/ | head -1 | grep -q 301'
 
-# ---- smart mode ----------------------------------------------------------------------------------
-printf '114.114.114.114/32\n223.5.5.5/32\n' >/var/lib/kerntun/china.txt
-printf '#server=/off.test/114.114.114.114 # disabled upstream entry\nserver=/cn.test/114.114.114.114\n' >/var/lib/kerntun/accelerated-domains.china.conf
-start_client smart
-check "9. smart client is up" 'grep -q "connected over" "$clog"'
-check "9. CN target reached directly (source = physical's address)" 'from 114.114.114.114 192.0.2.2'
-check "9. foreign target still through the tunnel" 'from 8.8.8.8 203.0.113.1'
+# ---- smart mode by a reload while the client cannot reach the server, back to global by another --
+ns isp nft add table inet block
+ns isp nft add chain inet block f '{ type filter hook forward priority 0; }'
+ns isp nft add rule inet block f ip daddr 203.0.113.1 drop
+start_client global
+wait_for 10 'grep -q "connect udp" "$clog"'
+echo smart >/var/lib/kerntun/mode
+kill -HUP $client
+check "9. a reload applies while connecting: CN target direct (source = physical's address)" 'wait_for 5 "from 114.114.114.114 192.0.2.2"'
+ns isp nft delete table inet block
+check "9. smart client connects once the server is reachable" 'wait_for 20 "grep -q \"connected over\" \"\$clog\""'
+check "9. resolvectl pointed kt0 at the smart-mode resolver" 'grep -qx "dns kt0 10.99.0.2" "$T/resolvectl.log"'
+check "9. foreign target through the tunnel" 'from 8.8.8.8 203.0.113.1'
 check "9. listed domain answered by the CN resolver" 'answer a.cn.test 1.1.1.1'
 check "9. other domain answered through the tunnel" 'answer a.example.org 2.2.2.2'
+echo global >/var/lib/kerntun/mode
+kill -HUP $client
+check "9. a reload back to global keeps the session: CN target through the tunnel" 'wait_for 5 "from 114.114.114.114 203.0.113.1" && [ $(grep -c "connected over" "$clog") = 1 ]'
 
 # ---- teardown: the server's QUIC socket must survive losing its kernel hook, and the module must unload
 kill $client
