@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"io"
 	"log"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -39,7 +38,6 @@ var transportName = [...]string{transportUDP: "udp", transportTCP: "tcp"}
 type session struct {
 	id         uint32
 	transport  uint8
-	expires    time.Time
 	closeOuter func() // UDP only: the TCP socket is closed right after the handoff
 }
 
@@ -150,7 +148,7 @@ func (c *client) tick() error {
 		return c.promote(c.connectAny(t))
 	case bad:
 		t, why = transportTCP, "udp degraded, switching to tcp"
-	case now.After(c.cur.expires) || s.state == stateRotate || s.rxPackets+s.rxLost >= 1<<26:
+	case s.state == stateRotate || s.rxPackets+s.rxLost >= 1<<26:
 		why = "rotating " + transportName[t] + " session"
 	case c.prev.id != 0 && now.After(c.until):
 		if trial {
@@ -179,7 +177,8 @@ func (c *client) tick() error {
 }
 
 // degraded reports whether, over the last window seconds, UDP lost more than
-// 10% of at least 200 expected packets, or we sent but received nothing.
+// 20% of at least 200 expected packets, or we sent at least 10 packets and got
+// nothing back. The 10 keeps one lost heartbeat reply from flipping the transport.
 func (c *client) degraded() bool {
 	if len(c.hist) <= window {
 		return false
@@ -187,7 +186,7 @@ func (c *client) degraded() bool {
 	a, b := c.hist[0], c.hist[window]
 	rx, tx := int64(b.rxPackets-a.rxPackets), b.txPackets-a.txPackets
 	lost := int64(b.rxLost - a.rxLost)
-	return rx+lost >= 200 && lost*10 > rx+lost || tx > 0 && rx == 0
+	return rx+lost >= 200 && lost*5 > rx+lost || tx >= 10 && rx == 0
 }
 
 // promote makes s the session the device sends on and keeps the one it
@@ -239,7 +238,7 @@ func (c *client) connect(t uint8) (s session, err error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	s = session{transport: t, expires: time.Now().Add(25*time.Minute + rand.N(10*time.Minute))}
+	s = session{transport: t}
 	if t == transportUDP {
 		err = c.connectUDP(ctx, &s)
 	} else {
@@ -288,8 +287,10 @@ func (c *client) connectUDP(ctx context.Context, s *session) (err error) {
 	}()
 
 	remote := netip.AddrPortFrom(c.cfg.Server, port)
+	// No keep-alives: the QUIC connection's only job is the handshake. It idles out
+	// after 30s; the kernel session then keeps the 5-tuple alive on its own.
 	qc, err = tr.Dial(ctx, net.UDPAddrFromAddrPort(remote),
-		clientTLSConfig(c.cfg, "h3"), &quic.Config{KeepAlivePeriod: 15 * time.Second})
+		clientTLSConfig(c.cfg, "h3"), nil)
 	if err != nil {
 		return err
 	}

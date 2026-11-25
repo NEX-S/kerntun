@@ -49,11 +49,17 @@ struct kt_session {
 	u64 rx_next;			/* UDP: largest packet number seen + 1; TCP: next record number */
 	unsigned long rx_window[BITS_TO_LONGS(KT_WINDOW)];
 	struct timer_list ack_timer;
-	u64 ack_mark;			/* tx_seq when the last datagram arrived */
+	u64 ack_mark;			/* tx_seq when the last authenticated packet arrived */
+	struct timer_list ka_timer;	/* liveness check and the client's idle heartbeat */
+	unsigned long ka_after;		/* heartbeat once tx has been idle this long */
+	unsigned long last_rx, last_tx;	/* jiffies: last authenticated rx, last tx */
 
-	/* TCP; tx_queue and tx_head_off are protected by sk->sk_lock.slock */
+	/* TCP; tx_queue, tx_tail and tx_head_off are protected by sk->sk_lock.slock */
 	struct strparser strp;
 	struct sk_buff_head tx_queue;	/* sealed records, in record-number order */
+	struct sk_buff *tx_tail;	/* unsealed record being coalesced */
+	struct timer_list tx_timer;	/* seals tx_tail after KT_COALESCE */
+	unsigned long tx_seal_at;	/* jiffies of the last sealed record */
 	unsigned int tx_head_off;	/* bytes of the first record already written */
 	struct work_struct tx_work;
 	void (*data_ready)(struct sock *sk);

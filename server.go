@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/subtle"
 	"crypto/tls"
 	"log"
@@ -15,11 +14,8 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
-
-type quicConnKey struct{}
 
 type peer struct {
 	name, dev string
@@ -94,9 +90,6 @@ func runServer(path string) error {
 	h3 := &http3.Server{
 		TLSConfig: tlsConf.Clone(), // http.Server edits its config while serving
 		Handler:   http.HandlerFunc(s.handle),
-		ConnContext: func(ctx context.Context, c *quic.Conn) context.Context {
-			return context.WithValue(ctx, quicConnKey{}, c)
-		},
 	}
 	h2 := &http.Server{Addr: https.String(), Handler: http.HandlerFunc(s.handle), TLSConfig: tlsConf}
 	mux := http.NewServeMux()
@@ -132,14 +125,18 @@ func (s *server) authenticate(r *http.Request) (*peer, *sessionKeys) {
 }
 
 // handle answers everyone with the site; an authenticated request also gets a
-// kernel session.
+// kernel session. TCP responses advertise h3 like a real site.
 func (s *server) handle(w http.ResponseWriter, r *http.Request) {
+	remote, isH3 := r.Context().Value(http3.RemoteAddrContextKey).(*net.UDPAddr)
+	if !isH3 {
+		w.Header().Set("Alt-Svc", `h3=":443"`)
+	}
 	if p, keys := s.authenticate(r); p != nil {
 		down, err := s.shape(r, p)
 		if err != nil {
 			log.Printf("%s: %v", p.name, err)
-		} else if qc, ok := r.Context().Value(quicConnKey{}).(*quic.Conn); ok {
-			s.installUDP(p, keys, qc)
+		} else if isH3 {
+			s.installUDP(p, keys, remote.AddrPort())
 		} else if h, ok := w.(http.Hijacker); ok {
 			if err := s.handoffTCP(h, r, p, keys, down); err != nil {
 				log.Printf("%s: tcp session: %v", p.name, err)
@@ -165,8 +162,7 @@ func (s *server) shape(r *http.Request, p *peer) (int, error) {
 	return down, cake(p.dev, down)
 }
 
-func (s *server) installUDP(p *peer, keys *sessionKeys, qc *quic.Conn) {
-	remote := qc.RemoteAddr().(*net.UDPAddr).AddrPort()
+func (s *server) installUDP(p *peer, keys *sessionKeys, remote netip.AddrPort) {
 	var id uint32
 	err := withFD(s.udp, func(fd int) (err error) {
 		id, err = s.k.sessionNew(p.ifindex, fd, keys, remote)
@@ -177,11 +173,6 @@ func (s *server) installUDP(p *peer, keys *sessionKeys, qc *quic.Conn) {
 		return
 	}
 	log.Printf("%s: udp session %d from %v", p.name, id, remote)
-	context.AfterFunc(qc.Context(), func() {
-		if err := s.k.sessionDel(p.ifindex, id); err != nil {
-			log.Printf("%s: delete udp session %d: %v", p.name, id, err)
-		}
-	})
 }
 
 // handoffTCP answers with the site page on the hijacked connection, then gives
@@ -202,6 +193,7 @@ func (s *server) handoffTCP(h http.Hijacker, r *http.Request, p *peer, keys *ses
 	res := rec.Result()
 	res.ContentLength = int64(rec.Body.Len())
 	res.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+	res.Header.Set("Alt-Svc", `h3=":443"`)
 	if err = res.Write(rw); err != nil {
 		return err
 	}

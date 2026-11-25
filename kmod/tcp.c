@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <linux/ip.h>
 #include <linux/unaligned.h>
 #include <net/tcp.h>
 
@@ -7,6 +8,8 @@
 #define KT_REC_HDR	5
 #define KT_REC_MAX	((1 << 14) + 256)
 #define KT_APPDATA	0x17	/* TLS content type application_data, also the inner content type */
+#define KT_COALESCE_MAX	(1 << 14)	/* inner bytes per record: a full TLS record */
+#define KT_COALESCE	msecs_to_jiffies(2)	/* burst packets wait at most this for coalescing */
 /* lockdep: xmit can run inside the rx path of another TCP socket, whose slock is held */
 #define KT_SLOCK_NESTING	2
 
@@ -51,19 +54,17 @@ static void kt_tcp_flush(struct kt_session *s)
 		netif_wake_queue(dev);
 }
 
-int kt_tcp_xmit(struct kt_session *s, struct sk_buff *skb)
+/* Queues skb's contents as one sealed record. The record number is taken here,
+   so queue order and record numbers always agree. Consumes skb. Caller holds slock. */
+static void kt_tcp_seal(struct kt_session *s, struct sk_buff *skb)
 {
-	struct sock *sk = s->sock->sk;
 	unsigned int len = skb->len;
 	u8 *hdr;
 	u64 seq;
 
-	spin_lock_nested(&sk->sk_lock.slock, KT_SLOCK_NESTING);
-	/* the record number and the queue position must agree */
 	if (!kt_tx_seq(s, &seq)) {
-		spin_unlock(&sk->sk_lock.slock);
 		kfree_skb(skb);
-		return -ENOSPC;
+		return;
 	}
 	*(u8 *)skb_put(skb, 1) = KT_APPDATA;
 	skb_put(skb, KT_TAG);
@@ -73,14 +74,77 @@ int kt_tcp_xmit(struct kt_session *s, struct sk_buff *skb)
 	hdr[2] = 3;
 	put_unaligned_be16(len + 1 + KT_TAG, hdr + 3);
 	kt_seal(&s->tx, seq, hdr + KT_REC_HDR, len + 1, hdr, KT_REC_HDR);
-
 	__skb_queue_tail(&s->tx_queue, skb);
-	/* an owner's release_sock() runs kt_tcp_release() */
+	s->tx_seal_at = jiffies;
+}
+
+static void kt_tcp_seal_tail(struct kt_session *s)
+{
+	struct sk_buff *skb = s->tx_tail;
+
+	s->tx_tail = NULL;
+	if (skb)
+		kt_tcp_seal(s, skb);
+}
+
+/* Starts a coalescing buffer. False on allocation failure: send uncoalesced. */
+static bool kt_tcp_tail(struct kt_session *s)
+{
+	struct sk_buff *tail;
+
+	tail = alloc_skb(KT_HEADROOM + KT_COALESCE_MAX + 1 + KT_TAG, GFP_ATOMIC);
+	if (!tail)
+		return false;
+	skb_reserve(tail, KT_HEADROOM);
+	s->tx_tail = tail;
+	mod_timer(&s->tx_timer, jiffies + KT_COALESCE);
+	return true;
+}
+
+/* Seals the coalescing buffer after KT_COALESCE so bursts do not linger. */
+static void kt_tcp_timeout(struct timer_list *t)
+{
+	struct kt_session *s = timer_container_of(s, t, tx_timer);
+	struct sock *sk = s->sock->sk;
+
+	spin_lock_nested(&sk->sk_lock.slock, KT_SLOCK_NESTING);
+	kt_tcp_seal_tail(s);
+	if (!sock_owned_by_user(sk))
+		kt_tcp_flush(s);
+	spin_unlock(&sk->sk_lock.slock);
+}
+
+int kt_tcp_xmit(struct kt_session *s, struct sk_buff *skb)
+{
+	struct sock *sk = s->sock->sk;
+	unsigned int len = skb->len;
+
+	spin_lock_nested(&sk->sk_lock.slock, KT_SLOCK_NESTING);
+	/* a tail that cannot hold this packet is sealed first */
+	if (s->tx_tail && s->tx_tail->len + len > KT_COALESCE_MAX)
+		kt_tcp_seal_tail(s);
+	if (s->tx_tail) {
+		skb_put_data(s->tx_tail, skb->data, len);
+		kfree_skb(skb);
+	} else if (skb_queue_empty(&s->tx_queue) &&
+		   time_after_eq(jiffies, s->tx_seal_at + KT_COALESCE)) {
+		/* sparse traffic goes out as its own record, without delay */
+		kt_tcp_seal(s, skb);
+	} else if (kt_tcp_tail(s)) {
+		skb_put_data(s->tx_tail, skb->data, len);
+		kfree_skb(skb);
+	} else {
+		kt_tcp_seal(s, skb); /* no buffer: no coalescing either */
+	}
+	/* a full tail does not wait for the timer */
+	if (s->tx_tail && s->tx_tail->len + KT_MTU > KT_COALESCE_MAX)
+		kt_tcp_seal_tail(s);
 	if (!sock_owned_by_user(sk))
 		kt_tcp_flush(s);
 	spin_unlock(&sk->sk_lock.slock);
 	dev_dstats_tx_add(s->kt->dev, len);
-	return 0;
+	/* a failed seal means the session hit the record-number limit */
+	return READ_ONCE(s->state) >= KT_LIMIT ? -ENOSPC : 0;
 }
 
 static int kt_tcp_parse(struct strparser *strp, struct sk_buff *skb)
@@ -117,16 +181,38 @@ static void kt_tcp_rcv(struct strparser *strp, struct sk_buff *skb)
 	if (!in || kt_open(&s->rx, s->rx_next++, in->data, len - KT_TAG, hdr, KT_REC_HDR))
 		goto fail;
 
-	/* inner plaintext: IP packet | 0x17 | zero padding */
+	/* inner plaintext: concatenated IPv4 packets | 0x17 | zero padding */
 	skb_trim(in, len - KT_TAG);
 	while (in->len && !in->data[in->len - 1])
 		skb_trim(in, in->len - 1);
 	if (!in->len || in->data[in->len - 1] != KT_APPDATA)
 		goto fail;
 	skb_trim(in, in->len - 1);
+	if (!in->len)
+		goto fail;
 
 	atomic64_inc(&s->rx_packets);
-	kt_recv(s, in);
+	/* each IPv4 packet carries its own length; the last one is delivered in place */
+	while (in->len) {
+		struct sk_buff *pkt = in;
+		unsigned int plen;
+
+		if (in->len < sizeof(struct iphdr))
+			goto fail;
+		plen = get_unaligned_be16(in->data + 2);
+		if (plen < sizeof(struct iphdr) || plen > in->len)
+			goto fail;
+		if (plen < in->len) {
+			pkt = netdev_alloc_skb_ip_align(s->kt->dev, plen);
+			if (!pkt)
+				goto fail;
+			skb_put_data(pkt, in->data, plen);
+			__skb_pull(in, plen);
+		}
+		kt_recv(s, pkt);
+		if (pkt == in)
+			return;
+	}
 	return;
 fail:
 	kfree_skb(in);
@@ -202,6 +288,8 @@ int kt_tcp_attach(struct kt_session *s)
 
 	skb_queue_head_init(&s->tx_queue);
 	INIT_WORK(&s->tx_work, kt_tcp_tx_work);
+	timer_setup(&s->tx_timer, kt_tcp_timeout, 0);
+	s->tx_seal_at = jiffies - KT_COALESCE;
 
 	lock_sock(sk);
 	if (sk->sk_prot != &tcp_prot)
@@ -248,7 +336,9 @@ void kt_tcp_detach(struct kt_session *s)
 void kt_tcp_free(struct kt_session *s)
 {
 	strp_done(&s->strp);
+	timer_shutdown_sync(&s->tx_timer);
 	cancel_work_sync(&s->tx_work);
+	kfree_skb(s->tx_tail);
 	__skb_queue_purge(&s->tx_queue);
 }
 

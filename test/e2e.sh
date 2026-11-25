@@ -133,6 +133,12 @@ sleep 1
 check "1. target sees the server WAN address (icmp)" 'tcpdump -nr "$T/icmp.pcap" "src 203.0.113.1 and dst 8.8.8.8" | grep -q .'
 check "1. target sees the server WAN address (tcp)" 'from 8.8.8.8 203.0.113.1'
 
+# The QUIC connection idles out at 30s; the kernel heartbeats must keep the
+# session alive on both sides well past the 90s liveness timeout.
+sleep 100
+check "1b. session alive after 100s idle (QUIC connection long gone)" 'from 8.8.8.8 203.0.113.1'
+check "1b. server never deleted the session" '! grep -q "laptop: session .* dead" "$T/server.log"'
+
 down=$(mbit -t 8 -R)
 up=$(mbit -t 8)
 check "2. iperf3 download ${down} Mbit/s (want ~100: the server's bandwidth, below the client's 200)" 'near $down 100'
@@ -182,11 +188,16 @@ check "6. client switched to TCP in ${switch}s (want <=10)" 'awk -v s=$switch "B
 check "6. ping over TCP" 'ping -c3 -W2 8.8.8.8'
 tcp=$(mbit -t 5)
 check "6. iperf3 upload over TCP ${tcp} Mbit/s (want ~50)" 'near $tcp 50'
+ns physical timeout 15 tcpdump -ni wifi0 -c3 'tcp port 443 and tcp[((tcp[12]&0xf0)>>2)]=0x17 and tcp[((tcp[12]&0xf0)>>2)+3]>=0x20' -w "$T/bigrec.pcap" 2>/dev/null &
+bigrec=$!
 tcp=$(mbit -t 5 -R)
 check "6. iperf3 download over TCP ${tcp} Mbit/s (want ~100)" 'near $tcp 100'
+check "6. coalesced TLS records (length >= 8KB) on the wire" 'wait $bigrec'
 check "6. TLS 17 03 03 records on TCP/443" 'wifi3 "tcp port 443 and tcp[((tcp[12]&0xf0)>>2):2]=0x1703 and tcp[((tcp[12]&0xf0)>>2)+2]=0x03"'
+check "6. server reaps the starved UDP session after 90s" 'wait_for 120 "grep -q \"laptop: session .* dead: connection timed out\" \"\$T/server.log\""'
 ns isp nft delete table inet block
-check "6. UDP trial brings UDP back" 'wait_for 100 "grep -q \"udp trial succeeded\" \"\$clog\""'
+# A trial that fires while UDP is still blocked backs off 2 minutes first.
+check "6. UDP trial brings UDP back" 'wait_for 180 "grep -q \"udp trial succeeded\" \"\$clog\""'
 check "6. ping over UDP again" 'ping -c3 -W2 8.8.8.8'
 check "6. UDP/443 carries the data again" 'wifi3 "udp port 443"'
 kill $pinger

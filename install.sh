@@ -79,6 +79,7 @@ cn_dns=$(keep cn_dns '"223.5.5.5"') dns=$(keep dns '"10.99.0.1"')
 sudo install -d -m 0700 /etc/kerntun
 sudo sh -c "umask 077 && cat >$cfg" <<EOF
 server = "$ip"
+sni = "$ip.nip.io"
 pin = "$pin"
 psk = "$psk"
 address = "$address"

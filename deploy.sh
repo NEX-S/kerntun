@@ -2,7 +2,7 @@
 # Server deployment:  ./deploy.sh root@VPS_IP [-p PORT] MBPS
 # MBPS is what the VPS can send, in Mbit/s. Builds kerntun here and sets up an Ubuntu/Debian VPS:
 # the Zabbly kernel if the running one is older than 7.3, the DKMS module, unbound, a Let's
-# Encrypt IP certificate and the kerntun service. Then run install.sh on each client.
+# Encrypt certificate for <VPS_IP>.nip.io and the kerntun service. Then run install.sh on each client.
 # Re-run it to upgrade: the certificate and the registered clients are kept.
 set -euo pipefail
 port=22
@@ -105,8 +105,8 @@ mkdir -p /srv/www
 [ -f /srv/www/index.html ] || printf '<!doctype html>\n<html lang="en">\n<head><meta charset="utf-8"><title>notes</title></head>\n<body><h1>notes</h1><p>Nothing here yet.</p></body>\n</html>\n' >/srv/www/index.html
 install -d -m 0700 /etc/kerntun /etc/kerntun/clients
 cat >/etc/kerntun/server.toml <<CONF
-cert = "/etc/letsencrypt/live/$ip/fullchain.pem"
-key = "/etc/letsencrypt/live/$ip/privkey.pem"
+cert = "/etc/letsencrypt/live/$ip.nip.io/fullchain.pem"
+key = "/etc/letsencrypt/live/$ip.nip.io/privkey.pem"
 site = "/srv/www"
 wan = "$(ip route show default | awk '{print $5; exit}')"
 bandwidth = $mbps
@@ -115,7 +115,8 @@ systemctl restart unbound
 systemctl daemon-reload && systemctl enable -q kerntun && systemctl restart kerntun
 sleep 2
 systemctl is-active -q kerntun || { journalctl -u kerntun -n 20 --no-pager; exit 1; }
-[ -e /etc/letsencrypt/live/$ip ] || certbot certonly -n -q --agree-tos --register-unsafely-without-email \
-	--webroot -w /srv/www --preferred-profile shortlived --ip-address $ip --reuse-key
+# The name costs nothing and needs no registration; --reuse-key keeps the clients' pin stable.
+[ -e /etc/letsencrypt/live/$ip.nip.io ] || certbot certonly -n -q --agree-tos --register-unsafely-without-email \
+	--webroot -w /srv/www -d $ip.nip.io --reuse-key
 EOF
 echo "done: now run install.sh on each client"

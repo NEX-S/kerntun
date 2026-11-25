@@ -11,6 +11,10 @@
 #define KT_HDR_LEN	9	/* first byte, DCID, packet number */
 #define KT_DATAGRAM	0x30
 #define KT_ACK_DELAY	msecs_to_jiffies(25)
+#define KT_KA_CHECK	msecs_to_jiffies(5000)	/* liveness timer period */
+#define KT_KA_MIN	msecs_to_jiffies(15000)	/* heartbeat after 15-20s of tx idleness */
+#define KT_KA_JIT	msecs_to_jiffies(5000)
+#define KT_LIVENESS	msecs_to_jiffies(90000)	/* no authenticated rx for this long: dead */
 
 /* RFC 9001 5.4: header protection, sample = the first 16 bytes after the packet number */
 static void kt_hp(const struct kt_key *k, u8 *hdr)
@@ -78,6 +82,7 @@ static int kt_udp_rcv(struct sock *sk, struct sk_buff *skb)
 		goto drop;
 
 	atomic64_inc(&s->rx_packets);
+	WRITE_ONCE(s->last_rx, jiffies);
 	remote = kt_remote(ip_hdr(skb)->saddr, udp_hdr(skb)->source);
 	if (remote != atomic64_read(&s->remote)) {
 		atomic64_set(&s->remote, remote);
@@ -85,7 +90,13 @@ static int kt_udp_rcv(struct sock *sk, struct sk_buff *skb)
 	}
 
 	if (hdr[KT_HDR_LEN] != KT_DATAGRAM) {
-		/* the passive reply; anything else is not ours either */
+		/* A heartbeat or a passive reply: all padding. Only the server (follow)
+		 * answers padding; the client would ping-pong with its own heartbeat. */
+		if (READ_ONCE(s->kt->follow)) {
+			WRITE_ONCE(s->ack_mark, atomic64_read(&s->tx_seq));
+			if (!timer_pending(&s->ack_timer))
+				mod_timer(&s->ack_timer, jiffies + KT_ACK_DELAY);
+		}
 		consume_skb(skb);
 		return 0;
 	}
@@ -125,6 +136,7 @@ static int kt_udp_send(struct kt_session *s, struct sk_buff *skb)
 		kfree_skb(skb);
 		return -ENOSPC;
 	}
+	WRITE_ONCE(s->last_tx, jiffies);
 	skb_put(skb, KT_TAG);
 	hdr = skb_push(skb, KT_HDR_LEN);
 	hdr[0] = KT_SHORT_HDR;
@@ -153,21 +165,48 @@ int kt_udp_xmit(struct kt_session *s, struct sk_buff *skb)
 	return kt_udp_send(s, skb);
 }
 
-/* Answers a packet that carried data and got no packet in return, like a QUIC ACK-only packet. */
-static void kt_udp_ack(struct timer_list *t)
+/* A PADDING packet of 29-35 bytes, like a QUIC ACK-only packet. */
+static void kt_udp_pad(struct kt_session *s)
 {
-	struct kt_session *s = timer_container_of(s, t, ack_timer);
 	struct sk_buff *skb;
 
-	if (atomic64_read(&s->tx_seq) != READ_ONCE(s->ack_mark))
-		return;
-	skb = alloc_skb(KT_HEADROOM + 4 + KT_TAG, GFP_ATOMIC);
+	skb = alloc_skb(KT_HEADROOM + 10 + KT_TAG, GFP_ATOMIC);
 	if (!skb)
 		return;
 	skb_reserve(skb, KT_HEADROOM);
-	skb_put_zero(skb, 4);
+	skb_put_zero(skb, 4 + get_random_u32_below(7));
 	skb->dev = s->kt->dev;
 	kt_udp_send(s, skb);
+}
+
+/* Answers a packet that got no packet in return, like a QUIC ACK-only packet. */
+static void kt_udp_ack(struct timer_list *t)
+{
+	struct kt_session *s = timer_container_of(s, t, ack_timer);
+
+	if (atomic64_read(&s->tx_seq) == READ_ONCE(s->ack_mark))
+		kt_udp_pad(s);
+}
+
+/* Every 5s: declare the session dead after 90s of silence, and on the client
+ * heartbeat once tx has been idle for ka_after. The server (follow) never
+ * originates packets: its replies keep the client's last_rx fresh, and the
+ * client's rx-driven switch to TCP still notices a dead upstream. */
+static void kt_udp_ka(struct timer_list *t)
+{
+	struct kt_session *s = timer_container_of(s, t, ka_timer);
+	unsigned long now = jiffies;
+
+	if (time_after(now, READ_ONCE(s->last_rx) + KT_LIVENESS)) {
+		kt_session_dead(s, ETIMEDOUT);
+		return;
+	}
+	if (!READ_ONCE(s->kt->follow) &&
+	    time_after_eq(now, READ_ONCE(s->last_tx) + s->ka_after)) {
+		kt_udp_pad(s);
+		s->ka_after = KT_KA_MIN + get_random_u32_below(KT_KA_JIT);
+	}
+	mod_timer(&s->ka_timer, now + KT_KA_CHECK);
 }
 
 int kt_udp_attach(struct kt_session *s)
@@ -182,6 +221,9 @@ int kt_udp_attach(struct kt_session *s)
 
 	spin_lock_init(&s->rx_lock);
 	timer_setup(&s->ack_timer, kt_udp_ack, 0);
+	timer_setup(&s->ka_timer, kt_udp_ka, 0);
+	s->last_rx = s->last_tx = jiffies;
+	s->ka_after = KT_KA_MIN + get_random_u32_below(KT_KA_JIT);
 	err = dst_cache_init(&s->dst_cache, GFP_KERNEL);
 	if (err)
 		return err;
@@ -203,6 +245,7 @@ int kt_udp_attach(struct kt_session *s)
 	if (!err) {
 		s->socks = socks;
 		list_add_rcu(&s->sock_node, socks);
+		mod_timer(&s->ka_timer, jiffies + KT_KA_CHECK);
 	}
 	release_sock(sk);
 	if (err)
@@ -229,6 +272,7 @@ void kt_udp_detach(struct kt_session *s)
 void kt_udp_free(struct kt_session *s)
 {
 	timer_shutdown_sync(&s->ack_timer);
+	timer_shutdown_sync(&s->ka_timer);
 	dst_cache_destroy(&s->dst_cache);
 	if (list_empty(s->socks))
 		kfree(s->socks);

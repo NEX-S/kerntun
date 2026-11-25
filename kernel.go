@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"slices"
@@ -203,7 +204,7 @@ func installTCP(k *kernel, ifindex int, conn *net.TCPConn, keys *sessionKeys, tx
 			{unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, 128 << 10},
 			{unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(15 * time.Second / time.Millisecond)},
 			{unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1},
-			{unix.IPPROTO_TCP, unix.TCP_KEEPIDLE, 25},
+			{unix.IPPROTO_TCP, unix.TCP_KEEPIDLE, 20 + rand.IntN(21)},
 			{unix.IPPROTO_TCP, unix.TCP_KEEPINTVL, 5},
 			{unix.IPPROTO_TCP, unix.TCP_KEEPCNT, 3},
 		} {
