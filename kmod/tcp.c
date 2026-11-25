@@ -50,8 +50,7 @@ static void kt_tcp_flush(struct kt_session *s)
 		kfree_skb(skb);
 		s->tx_head_off = 0;
 	}
-	if (netif_queue_stopped(dev))
-		netif_wake_queue(dev);
+	netif_wake_queue(dev);
 }
 
 /* Queues skb's contents as one sealed record. The record number is taken here,
@@ -123,18 +122,15 @@ int kt_tcp_xmit(struct kt_session *s, struct sk_buff *skb)
 	/* a tail that cannot hold this packet is sealed first */
 	if (s->tx_tail && s->tx_tail->len + len > KT_COALESCE_MAX)
 		kt_tcp_seal_tail(s);
-	if (s->tx_tail) {
-		skb_put_data(s->tx_tail, skb->data, len);
-		kfree_skb(skb);
-	} else if (skb_queue_empty(&s->tx_queue) &&
-		   time_after_eq(jiffies, s->tx_seal_at + KT_COALESCE)) {
-		/* sparse traffic goes out as its own record, without delay */
+	/* Sparse traffic, 2 ms after the last record: one packet per record, out at
+	 * once. A burst is coalesced into a tail that the timer seals. */
+	if (!s->tx_tail && time_after_eq(jiffies, s->tx_seal_at + KT_COALESCE))
 		kt_tcp_seal(s, skb);
-	} else if (kt_tcp_tail(s)) {
+	else if (s->tx_tail || kt_tcp_tail(s)) {
 		skb_put_data(s->tx_tail, skb->data, len);
 		kfree_skb(skb);
 	} else {
-		kt_tcp_seal(s, skb); /* no buffer: no coalescing either */
+		kt_tcp_seal(s, skb); /* no memory for a tail: no coalescing either */
 	}
 	/* a full tail does not wait for the timer */
 	if (s->tx_tail && s->tx_tail->len + KT_MTU > KT_COALESCE_MAX)
@@ -193,8 +189,8 @@ static void kt_tcp_rcv(struct strparser *strp, struct sk_buff *skb)
 
 	atomic64_inc(&s->rx_packets);
 	/* each IPv4 packet carries its own length; the last one is delivered in place */
-	while (in->len) {
-		struct sk_buff *pkt = in;
+	for (;;) {
+		struct sk_buff *pkt;
 		unsigned int plen;
 
 		if (in->len < sizeof(struct iphdr))
@@ -202,18 +198,17 @@ static void kt_tcp_rcv(struct strparser *strp, struct sk_buff *skb)
 		plen = get_unaligned_be16(in->data + 2);
 		if (plen < sizeof(struct iphdr) || plen > in->len)
 			goto fail;
-		if (plen < in->len) {
-			pkt = netdev_alloc_skb_ip_align(s->kt->dev, plen);
-			if (!pkt)
-				goto fail;
-			skb_put_data(pkt, in->data, plen);
-			__skb_pull(in, plen);
-		}
-		kt_recv(s, pkt);
-		if (pkt == in)
+		if (plen == in->len) {
+			kt_recv(s, in);
 			return;
+		}
+		pkt = netdev_alloc_skb_ip_align(s->kt->dev, plen);
+		if (!pkt)
+			goto fail;
+		skb_put_data(pkt, in->data, plen);
+		__skb_pull(in, plen);
+		kt_recv(s, pkt);
 	}
-	return;
 fail:
 	kfree_skb(in);
 	kt_tcp_fail(s);

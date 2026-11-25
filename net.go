@@ -93,7 +93,7 @@ func setupClient(cfg *ClientConfig) (int, error) {
 	// address and sends router solicitations into it.
 	err = sh("sysctl -w net.ipv6.conf.kt0.disable_ipv6=1",
 		"ip addr replace "+cfg.Address.String()+" peer "+serverInner+" dev kt0",
-		"ip link set kt0 mtu 1280 up",
+		"ip link set kt0 up",
 		"ip route replace default dev kt0",
 		"ip addr replace 10.98.0.2/30 dev kv0",
 		"ip link set kv0 up",
@@ -181,7 +181,7 @@ func setupServer(cfg *ServerConfig, peers []peer) error {
 		err := sh("ip link add "+p.dev+" type kerntun",
 			"sysctl -w net.ipv6.conf."+p.dev+".disable_ipv6=1",
 			"ip addr add "+serverInner+"/32 peer "+p.address.String()+"/32 dev "+p.dev,
-			"ip link set "+p.dev+" mtu 1280 up")
+			"ip link set "+p.dev+" up")
 		if err != nil {
 			return err
 		}

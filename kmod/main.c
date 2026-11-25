@@ -172,6 +172,7 @@ static int kt_dev_init(struct net_device *dev)
 	struct kt_dev *kt = netdev_priv(dev);
 
 	kt->dev = dev;
+	kt->follow = true;
 	INIT_LIST_HEAD(&kt->sessions);
 	return gro_cells_init(&kt->gro_cells, dev);
 }

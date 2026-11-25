@@ -30,6 +30,7 @@ start_client() {
 	echo "$1" >/var/lib/kerntun/mode
 	cat >"$T/client.toml" <<-EOF
 		server = "203.0.113.1"
+		sni = "203.0.113.1.nip.io"
 		pin = "$pin"
 		psk = "$psk"
 		address = "10.99.0.2"
@@ -138,6 +139,10 @@ check "1. target sees the server WAN address (tcp)" 'from 8.8.8.8 203.0.113.1'
 sleep 100
 check "1b. session alive after 100s idle (QUIC connection long gone)" 'from 8.8.8.8 203.0.113.1'
 check "1b. server never deleted the session" '! grep -q "laptop: session .* dead" "$T/server.log"'
+# quic-go has to answer the server's last QUIC packets until its connection idles out; closed
+# early, it leaves the server retransmitting into a socket nobody reads.
+check "1b. no unread datagrams on the outer socket" \
+	'! ns physical ss -uan | awk "NR > 1 && \$2 != 0 { f = 1 } END { exit !f }"'
 
 down=$(mbit -t 8 -R)
 up=$(mbit -t 8)
@@ -150,6 +155,7 @@ check "5. LAN host reachable, sees physical's LAN address" 'from 192.168.50.10 1
 # ---- a second client at the same time, in its own pair of netns ---------------------------------
 cat >"$T/c2.toml" <<-EOF
 	server = "203.0.113.1"
+	sni = "203.0.113.1.nip.io"
 	pin = "$pin"
 	psk = "$psk2"
 	address = "10.99.0.3"
@@ -201,6 +207,9 @@ check "6. UDP trial brings UDP back" 'wait_for 180 "grep -q \"udp trial succeede
 check "6. ping over UDP again" 'ping -c3 -W2 8.8.8.8'
 check "6. UDP/443 carries the data again" 'wifi3 "udp port 443"'
 kill $pinger
+# The server's answer to the client's last passive reply is still up to 50 ms out. Let it
+# land before kt0 goes, or it meets a closed port and the client answers with ICMP.
+sleep 1
 
 # ---- fail closed ---------------------------------------------------------------------------------
 kill -9 $client

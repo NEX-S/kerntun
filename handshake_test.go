@@ -46,7 +46,7 @@ func TestHandshake(t *testing.T) {
 	spki, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
 	must(err)
 	pin := sha256.Sum256(spki)
-	cfg := &ClientConfig{Server: netip.MustParseAddr("127.0.0.1"), Pin: base64.StdEncoding.EncodeToString(pin[:])}
+	cfg := &ClientConfig{Server: netip.MustParseAddr("127.0.0.1"), SNI: "kerntun.test", Pin: base64.StdEncoding.EncodeToString(pin[:])}
 
 	good, other := newPSK(), newPSK()
 	s := &server{peers: []peer{{name: "laptop", psk: good}}}

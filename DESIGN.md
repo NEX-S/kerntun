@@ -55,7 +55,7 @@ UDP/TCP 443 ── kerntun 守护进程：quic-go/http3 + net/http 静态站，�
 - 会话持有用户态交来的 socket（file 引用直到会话释放）、两个方向的密钥（AES-GCM 密钥、IV，UDP 另有头保护密钥和连接 ID）、`tx_seq` 和 `rx_packets`/`rx_lost` 计数。承载由 socket 类型决定。
 - UDP 会话：对端地址放在一个 `atomic64` 里，随通过认证的包更新；另有 dst 缓存、重放窗口、回包定时器和保活定时器。TCP 会话：strparser，以及已加密、按记录号排队的 `tx_queue`、正在攒包的 `tx_tail` 和队首的部分写入偏移。
 - **会话表**：一个设备可同时有多个会话。先建后切时新旧会话并存，旧会话只收不发，直到用户态删除它。
-- **follow**：只用于服务端。服务端设备每解密一个含数据的包，就把 `tx` 设为该会话（只在变化时写）。客户端绝不 follow，否则先建后切时，旧会话收到的回包会把 `tx` 拉回旧会话。
+- **follow**：设备默认 follow：每解密一个含数据的包，就把 `tx` 设为该会话（只在变化时写）。服务端一直如此，所以总是从客户端正在用的那条承载回包。客户端每次 `DEV_SET` 选中会话后不再 follow，否则先建后切时，旧会话收到的回包会把 `tx` 拉回旧会话。
 - **共享 UDP socket**：服务端所有会话共用 443 端口的 UDP socket。
   - 第一次在某个 socket 上建会话时，用 `setup_udp_tunnel_sock` 挂上 `encap_rcv`，`sk_user_data` 指向按本端 cid 查会话的小表。会话可能分属不同的 kt 设备。
   - 表变空时，照 ovpn 的 UDP detach 清掉 `encap_type`、`encap_rcv` 和 `sk_user_data`。quic-go 还在用这个 socket，钩子不能残留，否则 `rmmod` 后下一个数据报会跳进已释放的代码。
@@ -95,10 +95,10 @@ UDP/TCP 443 ── kerntun 守护进程：quic-go/http3 + net/http 静态站，�
   3. 设置 `sk_user_data`；替换 `sk_data_ready`、`sk_write_space`、`sk_state_change` 和 proto 的 `release_cb`。
   4. strparser 的 `parse_msg` 读 5 字节头，要求 `17 03 03`、长度不超过 2^14+256，返回 `5 + len`。接管时 socket 里可能已有数据，立刻驱动一次。
 - **接收**：nonce = `rx.iv ⊕ rx_seq++`，AAD = 5 字节头。解密后去掉尾部的 0，最后一个非 0 字节必须是 `0x17`，其余是首尾相接的若干个 IPv4 包，按 IP 首部的总长度字段切分（不需要额外分帧），逐个送入内层；最后一个包原地交付，前面的包各复制一份。任何失败 → 会话 `DEAD`（`EBADMSG`）。模块不主动关 socket：守护进程 `SESSION_DEL` 释放最后一个 file 引用时才关闭。TCP 有序，不需要重放窗口。
-- **发送（记录合并）**：稀疏流量——发送队列空且距上次封记录已满 2 ms——维持一包一记录、立即封发，不加任何延迟；密集流量把内层包追加进未密封的队尾缓冲 `tx_tail`（内层字节上限 16 KB，即一条满 TLS 记录），攒满或 2 ms 定时器到期就封成一条记录 `17 03 03 len | AEAD(内层包… | 0x17) | tag`，nonce = `tx.iv ⊕ tx_seq++`，放进 `tx_queue`；缓冲分配失败回退到立即封。于是线上记录尺寸和真实 HTTPS 一样随负载变化：批量下载以 16 KB 记录为主，不再暴露内层 MTU，也没有"上传方向全是 62 字节微记录"（内层 TCP ACK 逐包成记录）的指纹。用量上限同 UDP。socket 没被用户态占用时，在 `sk_lock.slock` 下用 `skb_send_sock_locked` 从队首写；被占用时由替换的 `release_cb` 来写。部分写入记下 `tx_head_off`，下次接着写。已分配记录号的记录一律不能丢，否则对端的 `rx_seq` 会错位；只有会话死掉时才清空队列。
+- **发送（记录合并）**：距上一条记录已满 2 ms 的稀疏流量维持一包一记录、立即封发，不加任何延迟；密集流量把内层包追加进未密封的队尾缓冲 `tx_tail`（内层字节上限 16 KB，即一条满 TLS 记录），攒满或 2 ms 定时器到期就封成一条记录 `17 03 03 len | AEAD(内层包… | 0x17) | tag`，nonce = `tx.iv ⊕ tx_seq++`，放进 `tx_queue`；缓冲分配失败回退到立即封。于是线上记录尺寸和真实 HTTPS 一样随负载变化：批量下载以 16 KB 记录为主，不再暴露内层 MTU，也没有"上传方向全是 62 字节微记录"（内层 TCP ACK 逐包成记录）的指纹。用量上限同 UDP。socket 没被用户态占用时，在 `sk_lock.slock` 下用 `skb_send_sock_locked` 从队首写；被占用时由替换的 `release_cb` 来写。部分写入记下 `tx_head_off`，下次接着写。已分配记录号的记录一律不能丢，否则对端的 `rx_seq` 会错位；只有会话死掉时才清空队列。
 - **流控**：用户态把 `TCP_NOTSENT_LOWAT` 设为 128 KB，满载时短写是常态。短写或 `-EAGAIN` 时 `netif_stop_queue(kt)`，此时内核已经置了 `SOCK_NOSPACE`，之后会调 `sk_write_space`，在那里（经 workqueue）继续写，队列写空后 `netif_wake_queue`。模块不要自己比较 notsent 的大小：那样不会置这一位，`sk_write_space` 就永远不会来。效果是积压回到 kt 上的 cake，由它做主动队列管理，而不是堆在 socket 缓冲里。
 - **断开**：`sk_state_change` 发现连接不在已建立状态时，会话 `DEAD`（记录 `sk_err`）。`tx` 指针不清空，由发送路径检查会话状态，避免与收包路径改写 `tx` 竞争。
-- **保活与超时**全用 socket 选项（§4.3），模块没有定时器。
+- **保活与超时**全用 socket 选项（§4.3）。
 
 ### 2.5 加密
 
@@ -121,10 +121,10 @@ family `kerntun`，版本 1，所有命令要求 `GENL_ADMIN_PERM`。`ifindex` �
 |---|---|---|
 | `SESSION_NEW` | `IFINDEX` u32；`FD` u32（AF_INET 的已连接 TCP 或已绑定 UDP socket）；`TX`、`RX`（各一个 `struct kt_dir_keys`：key 32B、hp 32B、iv 12B、cid 4B，TX 的 cid 是对端的、RX 的是自己的）；`REMOTE`（`struct sockaddr_in`，UDP 对端，TCP 填零） | `SESSION_ID` u32 |
 | `SESSION_DEL` | `IFINDEX`，`SESSION_ID` | — |
-| `DEV_SET` | `IFINDEX`，`TX_SESSION` u32（0 表示 follow） | — |
+| `DEV_SET` | `IFINDEX`，`TX_SESSION` u32 | — |
 | `DEV_GET` | `IFINDEX` | 每个会话一个嵌套 `SESSION`：`SESSION_ID`、`TX_PACKETS`（= `min(tx_seq, 2^27)`）、`RX_PACKETS`、`RX_LOST`、`STATE`，`DEAD` 时另有 `ERROR`（errno） |
 
-**fd 交接**：模块在调用者的进程上下文里 `sockfd_lookup` 并持有 file 引用，之后用户态关掉自己的 fd 也不会关闭 socket。TCP 交接后用户态立即关闭 fd，关的是底层 `net.Conn` 而不是 `tls.Conn`，否则会发出 close_notify；UDP 的 fd 由 quic-go 继续使用。
+**fd 交接**：模块在调用者的进程上下文里 `sockfd_lookup` 并持有 file 引用，之后用户态关掉自己的 fd 也不会关闭 socket。TCP 交接后用户态立即关闭 fd，关的是底层 `net.Conn` 而不是 `tls.Conn`，否则会发出 close_notify；UDP 上 Go 的 socket 留到 QUIC 连接空闲过期才关（§4.2）。
 
 ## 3. 线格式
 
@@ -170,8 +170,7 @@ ekm      = TLS ExportKeyingMaterial("EXPORTER-kerntun", nil, 32)
 **会话密钥：**
 ```
 prk = HKDF-Extract(salt=kdf_key, ikm=ekm)
-对 dir ∈ {c2s, s2c}：key = Expand(prk, dir+" key", 32)，iv = Expand(prk, dir+" iv", 12)，
-                    hp = Expand(prk, dir+" hp", 32)，cid = Expand(prk, dir+" cid", 4)
+对 dir ∈ {c2s, s2c}：Expand(prk, dir, 80)，依次是 key 32、hp 32、iv 12、cid 4（struct kt_dir_keys）
 c2s 是客户端的发送方向；c2s 的 cid 是服务端的本端 cid。
 ```
 
@@ -181,7 +180,7 @@ c2s 是客户端的发送方向；c2s 的 cid 是服务端的本端 cid。
 
 **客户端**（socket 建在 physical 里，§6.2）：`ListenUDP` + `quic.Transport` 拨号，TLS 钉扎同上，不设 keep-alive；用 `http3` 发认证请求并读完响应，然后派生密钥、`SESSION_NEW`、`DEV_SET`。
 
-之后 quic-go 不再发任何包（内核的包走自己的 cid，到不了它）：这条 QUIC 连接约 30 秒空闲后静默过期，五元组上只剩内核会话的包，看上去像一次连接迁移。会话删除时 `closeOuter` 照常关闭 transport 和 socket（不然每次轮换漏一个 fd）；服务端的会话清理由内核的 90 秒无包判定和每秒 sweep 负责，不再挂 QUIC 连接的关闭回调。
+QUIC 只负责握手和认证。交接后 quic-go 没有自己的数据要发，但它的 socket 要留到这条连接空闲过期（约 30 秒）：服务端最后几个包还需要它确认，否则服务端会一直重传到自己的空闲超时。内核的包走另一组 cid，到不了 quic-go，所以两端都是静默过期，不发 CONNECTION_CLOSE；之后五元组上只有内核会话自己的包，看上去像一次连接迁移。Go 的 fd 随连接一起释放。服务端的会话清理由内核的 90 秒无包判定和每秒 sweep 负责。
 
 ### 4.3 TCP：crypto/tls + net/http
 
@@ -215,7 +214,7 @@ c2s 是客户端的发送方向；c2s 的 cid 是服务端的本端 cid。
 
 **reload**（SIGHUP）只重新应用模式（§7），不动隧道和会话。
 
-**服务端**：每次认证成功就 `SESSION_NEW`；每秒检查发现会话 `DEAD` 时 `SESSION_DEL`（UDP 由内核的 90 秒无包判定驱动，TCP 由 socket 状态驱动）；设备创建时设为 follow。
+**服务端**：每次认证成功就 `SESSION_NEW`；每秒检查发现会话 `DEAD` 时 `SESSION_DEL`（UDP 由内核的 90 秒无包判定驱动，TCP 由 socket 状态驱动）。
 
 ## 6. 路由与网络命名空间
 
@@ -312,10 +311,10 @@ nft 表 `inet kerntun`（`net.go`）：
   - 以当前用户装 GNOME 扩展；Shell 只在登录时加载扩展代码，所以首次安装和升级后要重新登录。
 - **使用**：`sudo kerntun-up` 启动，`sudo kerntun-up down` 停止，`sudo systemctl enable kerntun-up` 开机自启；开关和模式也可在 Quick Settings 里操作。服务器地址始终直连，VPN 开着时也能重跑两个脚本。
 - **多设备**：每台设备各跑一次 `install.sh`，各有地址和 PSK；服务端为每台建 `kt-<地址最后一段>`。
-- **有域名时**：服务端证书换成自己的域名证书，`client.toml` 的 `sni` 改成它（默认是 `<VPS_IP>.nip.io`，install.sh 写入）；客户端仍只认钉住的公钥。
+- **有域名时**：服务端证书和 `client.toml` 的 `sni`（证书上的名字，install.sh 写入 `<VPS_IP>.nip.io`）一起换成它；客户端仍只认钉住的公钥。
 
 ## 10. 测试
 
 - `go test`：真实的 TLS 和 QUIC 握手跑通认证与密钥派生，错误的 PSK、钉扎和非 ML-KEM 密钥交换都被拒绝。
 - 模块只在一次性 VM 里加载：`test/vm.sh 脚本` 用 virtme-ng 启动宿主内核，以 root 在仓库目录里运行脚本。
-- `test/vm.sh test/e2e.sh`（先编译模块和 `kerntun`）在一个 VM 里搭出客户端、physical、ISP、局域网、VPS 和第二个客户端，检查连通、源地址、限速、nmap 透明、100 秒空闲后会话仍存活（QUIC 连接早已过期，靠内核心跳）、UDP 被封时切 TCP 再回到 UDP 及服务端 90 秒收割旧会话、TLS 记录外观与线上 ≥8KB 的合并记录、Wi-Fi 侧零泄漏、fail-closed、诱饵站点、智能模式的直连和 DNS 分流、reload 切换模式，以及模块干净卸载。
+- `test/vm.sh test/e2e.sh`（先编译模块和 `kerntun`）在一个 VM 里搭出客户端、physical、ISP、局域网、VPS 和第二个客户端，检查连通、源地址、限速、nmap 透明、100 秒空闲后会话仍存活（QUIC 连接早已过期，靠内核心跳）、外层 socket 上没有无人读取的包、UDP 被封时切 TCP 再回到 UDP 及服务端 90 秒收割旧会话、TLS 记录外观与线上 ≥8KB 的合并记录、Wi-Fi 侧零泄漏、fail-closed、诱饵站点、智能模式的直连和 DNS 分流、reload 切换模式，以及模块干净卸载。

@@ -59,7 +59,7 @@ static int kt_nl_session_new(struct sk_buff *skb, struct genl_info *info)
 
 	/* nothing may fail once the session is added, so the reply is allocated first */
 	reply = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
-	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	s = kzalloc_obj(*s, GFP_KERNEL);
 	if (!reply || !s) {
 		err = -ENOMEM;
 		goto fail;
@@ -106,11 +106,10 @@ static int kt_nl_dev_set(struct sk_buff *skb, struct genl_info *info)
 	u32 id = nla_get_u32_default(info->attrs[KT_A_TX_SESSION], 0);
 	struct kt_session *s = kt_session_find(kt, id);
 
-	if (id && !s)
+	if (!s)
 		return -ENOENT;
-	WRITE_ONCE(kt->follow, !id);
-	if (s)
-		rcu_assign_pointer(kt->tx, s);
+	WRITE_ONCE(kt->follow, false);
+	rcu_assign_pointer(kt->tx, s);
 	netif_wake_queue(kt->dev);
 	return 0;
 }

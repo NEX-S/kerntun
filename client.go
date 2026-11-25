@@ -36,9 +36,8 @@ var transportName = [...]string{transportUDP: "udp", transportTCP: "tcp"}
 
 // session is one authenticated outer connection and its kernel session.
 type session struct {
-	id         uint32
-	transport  uint8
-	closeOuter func() // UDP only: the TCP socket is closed right after the handoff
+	id        uint32
+	transport uint8
 }
 
 type client struct {
@@ -128,7 +127,7 @@ func (c *client) tick() error {
 			c.hist = append(c.hist[max(0, len(c.hist)-window):], x)
 		case c.prev.id:
 		default:
-			c.drop(session{id: x.id}) // a previous process's session
+			c.drop(x.id) // a previous process's session
 		}
 	}
 
@@ -155,7 +154,7 @@ func (c *client) tick() error {
 			log.Print("udp trial succeeded")
 			c.backoff = minBackoff
 		}
-		c.drop(c.prev)
+		c.drop(c.prev.id)
 		c.prev = session{}
 		return nil
 	case !udp && now.After(c.udpAt):
@@ -197,7 +196,7 @@ func (c *client) promote(s session) error {
 		return err
 	}
 	if c.prev.id != 0 && c.prev.id != s.id {
-		c.drop(c.prev)
+		c.drop(c.prev.id)
 	}
 	if s.transport == transportTCP && c.cur.transport != transportTCP {
 		c.udpAt = time.Now().Add(c.backoff)
@@ -206,12 +205,9 @@ func (c *client) promote(s session) error {
 	return nil
 }
 
-func (c *client) drop(s session) {
-	if err := c.k.sessionDel(c.ifindex, s.id); err != nil {
-		log.Printf("delete session %d: %v", s.id, err)
-	}
-	if s.closeOuter != nil {
-		s.closeOuter()
+func (c *client) drop(id uint32) {
+	if err := c.k.sessionDel(c.ifindex, id); err != nil {
+		log.Printf("delete session %d: %v", id, err)
 	}
 }
 
@@ -254,11 +250,7 @@ func (c *client) authRequest(ctx context.Context, cs tls.ConnectionState) (*http
 	if err != nil {
 		return nil, nil, err
 	}
-	host := c.cfg.SNI
-	if host == "" {
-		host = c.cfg.Server.String()
-	}
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+host+"/", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+c.cfg.SNI+"/", nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -271,25 +263,14 @@ func (c *client) connectUDP(ctx context.Context, s *session) (err error) {
 	if err != nil {
 		return err
 	}
-	tr := &quic.Transport{Conn: udp}
-	var qc *quic.Conn
-	s.closeOuter = func() {
-		if qc != nil {
-			qc.CloseWithError(0, "")
-		}
-		tr.Close()
-		udp.Close()
-	}
 	defer func() {
 		if err != nil {
-			s.closeOuter()
+			udp.Close()
 		}
 	}()
 
 	remote := netip.AddrPortFrom(c.cfg.Server, port)
-	// No keep-alives: the QUIC connection's only job is the handshake. It idles out
-	// after 30s; the kernel session then keeps the 5-tuple alive on its own.
-	qc, err = tr.Dial(ctx, net.UDPAddrFromAddrPort(remote),
+	qc, err := (&quic.Transport{Conn: udp}).Dial(ctx, net.UDPAddrFromAddrPort(remote),
 		clientTLSConfig(c.cfg, "h3"), nil)
 	if err != nil {
 		return err
@@ -306,10 +287,20 @@ func (c *client) connectUDP(ctx context.Context, s *session) (err error) {
 	if _, err = io.Copy(io.Discard, resp.Body); err != nil {
 		return err
 	}
-	return withFD(udp, func(fd int) (err error) {
+	err = withFD(udp, func(fd int) error {
+		var err error
 		s.id, err = c.k.sessionNew(c.ifindex, fd, keys, remote)
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	// The kernel's reference keeps the socket up, but quic-go must stay on it to
+	// acknowledge the server's last packets; closed now, it would leave the server
+	// retransmitting them until its idle timeout. The socket is released when the QUIC
+	// connection has idled out, without a CONNECTION_CLOSE.
+	context.AfterFunc(qc.Context(), func() { udp.Close() })
+	return nil
 }
 
 func (c *client) connectTCP(ctx context.Context, s *session) (err error) {

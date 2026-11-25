@@ -39,7 +39,7 @@ enum {
 	KT_A_RX,		/* struct kt_dir_keys */
 	KT_A_REMOTE,		/* struct sockaddr_in: the UDP peer; zero for TCP */
 	KT_A_SESSION_ID,	/* u32 */
-	KT_A_TX_SESSION,	/* u32, 0 = follow */
+	KT_A_TX_SESSION,	/* u32: from now on the device sends on this session */
 	KT_A_SESSION,		/* nested, one per session in DEV_GET */
 	KT_A_TX_PACKETS,	/* u64 */
 	KT_A_RX_PACKETS,

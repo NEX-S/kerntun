@@ -9,7 +9,6 @@ port=22
 while [ $# -gt 0 ]; do
 	case $1 in
 	-p) port=$2 && shift ;;
-	-p*) port=${1#-p} ;;
 	*@*) target=$1 ;;
 	*) mbps=$1 ;;
 	esac

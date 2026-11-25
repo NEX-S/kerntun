@@ -68,11 +68,7 @@ func runServer(path string) error {
 		return err
 	}
 	for i := range s.peers {
-		p := &s.peers[i]
-		if p.ifindex, err = ifindex(p.dev); err != nil {
-			return err
-		}
-		if err = s.k.devSet(p.ifindex, 0); err != nil {
+		if s.peers[i].ifindex, err = ifindex(s.peers[i].dev); err != nil {
 			return err
 		}
 	}
@@ -83,7 +79,7 @@ func runServer(path string) error {
 	}
 
 	tlsConf := &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-		// Read per handshake: Let's Encrypt IP certificates are replaced every few days.
+		// Read per handshake, so that a renewed certificate needs no restart.
 		c, err := tls.LoadX509KeyPair(cfg.Cert, cfg.Key)
 		return &c, err
 	}}
@@ -191,7 +187,6 @@ func (s *server) handoffTCP(h http.Hijacker, r *http.Request, p *peer, keys *ses
 	rec := httptest.NewRecorder()
 	s.site.ServeHTTP(rec, r)
 	res := rec.Result()
-	res.ContentLength = int64(rec.Body.Len())
 	res.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
 	res.Header.Set("Alt-Svc", `h3=":443"`)
 	if err = res.Write(rw); err != nil {

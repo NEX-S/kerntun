@@ -71,7 +71,7 @@ static int kt_udp_rcv(struct sock *sk, struct sk_buff *skb)
 	if (list_entry_is_head(s, socks, sock_node))
 		return 1;
 
-	if (skb_linearize(skb) || skb_unclone(skb, GFP_ATOMIC))
+	if (skb_linearize_cow(skb))
 		goto drop;
 	__skb_pull(skb, sizeof(struct udphdr));
 	hdr = skb->data;
@@ -89,23 +89,21 @@ static int kt_udp_rcv(struct sock *sk, struct sk_buff *skb)
 		dst_cache_reset(&s->dst_cache);
 	}
 
+	/* The passive reply answers data, and on the server (follow) also the padding
+	 * that is a heartbeat or a reply. The client stays silent then, or the two
+	 * would ping-pong. */
+	if (hdr[KT_HDR_LEN] == KT_DATAGRAM || READ_ONCE(s->kt->follow)) {
+		WRITE_ONCE(s->ack_mark, atomic64_read(&s->tx_seq));
+		if (!timer_pending(&s->ack_timer))
+			mod_timer(&s->ack_timer, jiffies + KT_ACK_DELAY);
+	}
 	if (hdr[KT_HDR_LEN] != KT_DATAGRAM) {
-		/* A heartbeat or a passive reply: all padding. Only the server (follow)
-		 * answers padding; the client would ping-pong with its own heartbeat. */
-		if (READ_ONCE(s->kt->follow)) {
-			WRITE_ONCE(s->ack_mark, atomic64_read(&s->tx_seq));
-			if (!timer_pending(&s->ack_timer))
-				mod_timer(&s->ack_timer, jiffies + KT_ACK_DELAY);
-		}
 		consume_skb(skb);
 		return 0;
 	}
 
 	skb_trim(skb, skb->len - KT_TAG);
 	__skb_pull(skb, KT_HDR_LEN + 1);
-	WRITE_ONCE(s->ack_mark, atomic64_read(&s->tx_seq));
-	if (!timer_pending(&s->ack_timer))
-		mod_timer(&s->ack_timer, jiffies + KT_ACK_DELAY);
 	kt_recv(s, skb);
 	return 0;
 drop:
@@ -175,7 +173,6 @@ static void kt_udp_pad(struct kt_session *s)
 		return;
 	skb_reserve(skb, KT_HEADROOM);
 	skb_put_zero(skb, 4 + get_random_u32_below(7));
-	skb->dev = s->kt->dev;
 	kt_udp_send(s, skb);
 }
 
@@ -233,7 +230,7 @@ int kt_udp_attach(struct kt_session *s)
 	if (socks ? udp_sk(sk)->encap_type != KT_ENCAP_TYPE : udp_sk(sk)->encap_type) {
 		err = -EBUSY;
 	} else if (!socks) {
-		socks = kmalloc(sizeof(*socks), GFP_KERNEL);
+		socks = kmalloc_obj(*socks, GFP_KERNEL);
 		if (!socks) {
 			err = -ENOMEM;
 		} else {

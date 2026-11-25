@@ -6,7 +6,6 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
-	"slices"
 	"syscall"
 	"time"
 
@@ -17,7 +16,7 @@ import (
 
 // Session states mirror kmod/uapi.h.
 const (
-	stateAlive = iota
+	_ = iota // alive
 	stateRotate
 	stateLimit
 	stateDead
@@ -86,7 +85,7 @@ func (k *kernel) exec(cmd uint8, flags netlink.HeaderFlags, ae *netlink.Attribut
 		Header: genetlink.Header{Command: cmd, Version: k.family.Version},
 		Data:   data,
 	}, k.family.ID, netlink.Request|flags)
-	if err != nil || len(msgs) == 0 {
+	if err != nil {
 		return nil, err
 	}
 	return msgs[0].Data, nil
@@ -95,12 +94,11 @@ func (k *kernel) exec(cmd uint8, flags netlink.HeaderFlags, ae *netlink.Attribut
 // sessionNew hands the socket fd and keys to the kernel. remote is used by UDP
 // sessions only.
 func (k *kernel) sessionNew(ifindex, fd int, keys *sessionKeys, remote netip.AddrPort) (uint32, error) {
-	tx, rx := &keys.tx, &keys.rx
 	ae := netlink.NewAttributeEncoder()
 	ae.Uint32(attrIfindex, uint32(ifindex))
 	ae.Uint32(attrFD, uint32(fd))
-	ae.Bytes(attrTx, slices.Concat(tx.key[:], tx.hp[:], tx.iv[:], tx.cid[:]))
-	ae.Bytes(attrRx, slices.Concat(rx.key[:], rx.hp[:], rx.iv[:], rx.cid[:]))
+	ae.Bytes(attrTx, keys.tx[:])
+	ae.Bytes(attrRx, keys.rx[:])
 	ae.Bytes(attrRemote, sockaddr(remote))
 	data, err := k.exec(cmdSessionNew, 0, ae)
 	if err != nil {
@@ -122,7 +120,7 @@ func (k *kernel) sessionDel(ifindex int, id uint32) error {
 	return err
 }
 
-// devSet selects the session the device sends on; 0 means follow (server).
+// devSet selects the session the device sends on; the device stops following then.
 func (k *kernel) devSet(ifindex int, txSession uint32) error {
 	ae := netlink.NewAttributeEncoder()
 	ae.Uint32(attrIfindex, uint32(ifindex))
@@ -174,7 +172,7 @@ func sockaddr(a netip.AddrPort) []byte {
 	b := make([]byte, 16)
 	binary.NativeEndian.PutUint16(b, syscall.AF_INET)
 	binary.BigEndian.PutUint16(b[2:], a.Port())
-	copy(b[4:], a.Addr().Unmap().AsSlice())
+	copy(b[4:], a.Addr().AsSlice())
 	return b
 }
 

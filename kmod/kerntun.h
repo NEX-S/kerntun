@@ -72,7 +72,7 @@ struct kt_dev {
 	struct gro_cells gro_cells;
 	struct list_head sessions;	/* RCU; changed under rtnl */
 	struct kt_session __rcu *tx;
-	bool follow;			/* server: tx follows the session that last received data */
+	bool follow;			/* tx follows the session that last received data, until DEV_SET picks one */
 	u32 last_id;
 };
 

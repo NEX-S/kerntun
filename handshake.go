@@ -38,21 +38,15 @@ func (p psk) cookie(ekm []byte) string {
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:16])
 }
 
-type dirKeys struct {
-	key, hp [32]byte
-	iv      [12]byte
-	cid     [4]byte
-}
+// dirKeys is one direction's secrets, packed as struct kt_dir_keys (kmod/uapi.h).
+type dirKeys [80]byte
 
-// sessionKeys is what SESSION_NEW needs besides the socket. HP keys and CIDs
-// are used by the UDP transport only; a packet's local CID is rx.cid.
+// sessionKeys is what SESSION_NEW needs besides the socket: the HP keys and CIDs
+// inside are used by the UDP transport only; a packet's local CID is in rx.
 type sessionKeys struct{ tx, rx dirKeys }
 
 func deriveDir(prk []byte, dir string) (d dirKeys) {
-	copy(d.key[:], expand(prk, dir+" key", 32))
-	copy(d.iv[:], expand(prk, dir+" iv", 12))
-	copy(d.hp[:], expand(prk, dir+" hp", 32))
-	copy(d.cid[:], expand(prk, dir+" cid", 4))
+	copy(d[:], expand(prk, dir, len(d)))
 	return d
 }
 

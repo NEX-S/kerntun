@@ -10,7 +10,7 @@ const (
 
 type ClientConfig struct {
 	Server  netip.Addr `toml:"server"`
-	SNI     string     `toml:"sni"` // empty: connect by IP, no SNI
+	SNI     string     `toml:"sni"` // the certificate's name; <VPS_IP>.nip.io unless there is a domain
 	Pin     string     `toml:"pin"` // base64 SHA-256 of the server's SubjectPublicKeyInfo
 	PSK     string     `toml:"psk"` // base64, 32 bytes
 	Address netip.Addr `toml:"address"`
