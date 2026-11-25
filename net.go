@@ -209,6 +209,7 @@ table inet kerntun {
     iifname "kt-*" oifname %[1]q accept
     oifname "kt-*" ct state established,related accept
     iifname "kt-*" drop
+    oifname "kt-*" drop
   }
   chain postrouting { type nat hook postrouting priority srcnat;
     iifname "kt-*" oifname %[1]q masquerade

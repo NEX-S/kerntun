@@ -151,6 +151,14 @@ check "2. iperf3 upload ${up} Mbit/s (want ~50: the client's up)" 'near $up 50'
 check "3. nmap -sS open and closed port as from srv" 'same_as_srv -sS -p 7,9'
 check "3. nmap -sU open and closed port as from srv" 'same_as_srv -sU -p 53,54'
 check "5. LAN host reachable, sees physical's LAN address" 'from 192.168.50.10 192.168.50.2'
+# Only replies may enter a tunnel device: a datagram opened from the server's WAN side to the
+# client's inner address is dropped there.
+ip -n isp route add 10.99.0.2/32 via 203.0.113.1
+timeout 3 tcpdump -ni kt0 -c1 'udp dst port 9 and src host 203.0.113.2' >/dev/null 2>&1 &
+wan_in=$!
+sleep 1
+echo x | ns isp ncat -u -w1 10.99.0.2 9
+check "5. a datagram opened from the WAN side into the tunnel is dropped" 'wait $wan_in; [ $? = 124 ]'
 
 # ---- a second client at the same time, in its own pair of netns ---------------------------------
 cat >"$T/c2.toml" <<-EOF

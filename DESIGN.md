@@ -226,7 +226,7 @@ QUIC 只负责握手和认证。交接后 quic-go 没有自己的数据要发，
 
 nft 表 `inet kerntun`（`net.go`）：
 - input：从 kt 设备进来的只放行到 10.99.0.1 的 53 端口（unbound，§7）。
-- forward：`fib` 严格源地址校验，每个 kt 设备只认它对端的内层地址；不许去私网、回环、组播等保留地址；只放行 kt → WAN 和回程。
+- forward：`fib` 严格源地址校验，每个 kt 设备只认它对端的内层地址；不许去私网、回环、组播等保留地址；只放行 kt → WAN 和回程，其余涉及 kt 设备的转发一律丢弃，所以从服务器别的接口（私网、WireGuard）主动连入隧道客户端的包进不来。
 - postrouting：kt → WAN 做 masquerade。
 
 ### 6.2 客户端：physical netns（`kerntun-up`）
@@ -317,4 +317,4 @@ nft 表 `inet kerntun`（`net.go`）：
 
 - `go test`：真实的 TLS 和 QUIC 握手跑通认证与密钥派生，错误的 PSK、钉扎和非 ML-KEM 密钥交换都被拒绝。
 - 模块只在一次性 VM 里加载：`test/vm.sh 脚本` 用 virtme-ng 启动宿主内核，以 root 在仓库目录里运行脚本。
-- `test/vm.sh test/e2e.sh`（先编译模块和 `kerntun`）在一个 VM 里搭出客户端、physical、ISP、局域网、VPS 和第二个客户端，检查连通、源地址、限速、nmap 透明、100 秒空闲后会话仍存活（QUIC 连接早已过期，靠内核心跳）、外层 socket 上没有无人读取的包、UDP 被封时切 TCP 再回到 UDP 及服务端 90 秒收割旧会话、TLS 记录外观与线上 ≥8KB 的合并记录、Wi-Fi 侧零泄漏、fail-closed、诱饵站点、智能模式的直连和 DNS 分流、reload 切换模式，以及模块干净卸载。
+- `test/vm.sh test/e2e.sh`（先编译模块和 `kerntun`）在一个 VM 里搭出客户端、physical、ISP、局域网、VPS 和第二个客户端，检查连通、源地址、限速、nmap 透明、100 秒空闲后会话仍存活（QUIC 连接早已过期，靠内核心跳）、外层 socket 上没有无人读取的包、UDP 被封时切 TCP 再回到 UDP 及服务端 90 秒收割旧会话、TLS 记录外观与线上 ≥8KB 的合并记录、Wi-Fi 侧零泄漏、fail-closed、诱饵站点、从 WAN 侧主动连入隧道的数据报被丢弃、智能模式的直连和 DNS 分流、reload 切换模式，以及模块干净卸载。
