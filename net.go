@@ -53,8 +53,9 @@ func readLines(path string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var lines []string
-	for l := range strings.Lines(string(b)) {
+	all := strings.Split(string(b), "\n")
+	lines := all[:0]
+	for _, l := range all {
 		if l = strings.TrimSpace(l); l != "" && l[0] != '#' {
 			lines = append(lines, l)
 		}

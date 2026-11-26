@@ -26,7 +26,7 @@ func startDNS(cfg *ClientConfig) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	domains := map[string]bool{}
+	domains := make(map[string]bool, len(lines))
 	for _, line := range lines {
 		rest, ok := strings.CutPrefix(line, "server=/")
 		domain, _, ok2 := strings.Cut(rest, "/")
@@ -138,7 +138,8 @@ func readFramed(r io.Reader) ([]byte, error) {
 }
 
 func writeFramed(w io.Writer, m []byte) error {
-	_, err := w.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(m))), m...))
+	frame := net.Buffers{binary.BigEndian.AppendUint16(nil, uint16(len(m))), m}
+	_, err := frame.WriteTo(w)
 	return err
 }
 
