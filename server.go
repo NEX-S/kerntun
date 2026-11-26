@@ -112,9 +112,10 @@ func (s *server) authenticate(r *http.Request) (*peer, *sessionKeys) {
 	if err != nil {
 		return nil, nil
 	}
-	for _, p := range s.peers {
+	for i := range s.peers {
+		p := &s.peers[i]
 		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(p.psk.cookie(ekm))) == 1 {
-			return &p, p.psk.keys(ekm, true)
+			return p, p.psk.keys(ekm, true)
 		}
 	}
 	return nil, nil
@@ -132,7 +133,12 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Printf("%s: %v", p.name, err)
 		} else if isH3 {
-			s.installUDP(p, keys, remote.AddrPort())
+			id, err := s.k.installUDP(p.ifindex, s.udp, keys, remote.AddrPort())
+			if err != nil {
+				log.Printf("%s: udp session: %v", p.name, err)
+			} else {
+				log.Printf("%s: udp session %d from %v", p.name, id, remote)
+			}
 		} else if h, ok := w.(http.Hijacker); ok {
 			if err := s.handoffTCP(h, r, p, keys, down); err != nil {
 				log.Printf("%s: tcp session: %v", p.name, err)
@@ -156,19 +162,6 @@ func (s *server) shape(r *http.Request, p *peer) (int, error) {
 	}
 	down = min(down, s.bandwidth)
 	return down, cake(p.dev, down)
-}
-
-func (s *server) installUDP(p *peer, keys *sessionKeys, remote netip.AddrPort) {
-	var id uint32
-	err := withFD(s.udp, func(fd int) (err error) {
-		id, err = s.k.sessionNew(p.ifindex, fd, keys, remote)
-		return err
-	})
-	if err != nil {
-		log.Printf("%s: udp session: %v", p.name, err)
-		return
-	}
-	log.Printf("%s: udp session %d from %v", p.name, id, remote)
 }
 
 // handoffTCP answers with the site page on the hijacked connection, then gives
@@ -197,7 +190,7 @@ func (s *server) handoffTCP(h http.Hijacker, r *http.Request, p *peer, keys *ses
 	}
 	raw := conn.(*tls.Conn).NetConn().(*net.TCPConn)
 	defer raw.Close()
-	id, err := installTCP(s.k, p.ifindex, raw, keys, down, s.bandwidth)
+	id, err := s.k.installTCP(p.ifindex, raw, keys, down, s.bandwidth)
 	if err == nil {
 		log.Printf("%s: tcp session %d from %v", p.name, id, raw.RemoteAddr())
 	}

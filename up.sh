@@ -1,12 +1,20 @@
 #!/bin/bash
 # One-command client:   sudo kerntun-up   |   sudo kerntun-up down
 # The persistent kerntun-up.service owns the physical netns, NetworkManager and kerntun-client.
-# up checks a CN site and a foreign site; any failure restores the original network. Everything lives under /run, so without boot enablement
-# a reboot restores it too. systemctl enable kerntun-up starts the same checks at boot.
 set -u
+if [ "${1:-}" = --guard ]; then
+	# Cover both IP families in init before a partially completed interface move.
+	exec nft -f - <<'EOF'
+destroy table inet kerntun_start
+table inet kerntun_start {
+  chain output { type filter hook output priority filter; policy drop; oifname { "lo", "kt0" } accept; }
+  chain forward { type filter hook forward priority filter; policy drop; oifname "kt0" accept; }
+}
+EOF
+fi
 if [ "${1:-}" != --service ]; then
 	case ${1:-} in
-	down) exec systemctl stop kerntun-up.service ;;
+	down) exec systemctl start kerntun-down.service ;;
 	"")
 		since=@$(date +%s.%N)
 		systemctl start kerntun-up.service
@@ -25,6 +33,10 @@ in_physical() { ip netns exec physical "$@"; }
 
 down() {
 	say "restoring the original network"
+	if [ ! -e /run/netns/physical ]; then
+		nft destroy table inet kerntun_start
+		return
+	fi
 	rm -f "$rule" && udevadm control --reload
 	systemctl stop kerntun-client 2>/dev/null
 	ip link del kt0 2>/dev/null
@@ -37,23 +49,31 @@ down() {
 	rm -f /run/systemd/system/{NetworkManager,wpa_supplicant}.service.d/kerntun.conf /run/NetworkManager/conf.d/kerntun.conf
 	systemctl daemon-reload
 	ip netns del physical 2>/dev/null
-	systemctl start NetworkManager
+	systemctl start NetworkManager || return
+	nft destroy table inet kerntun_start || return
 	say "restored"
 }
 
-fail() { say "FAILED: $*"; down; exit 1; }
-check() { local what=$1; shift; "$@" >/dev/null 2>&1 || fail "$what"; say "ok: $what"; }
+fail() {
+	trap - ERR
+	set +e
+	say "FAILED: $*"
+	if [ "$(cat /var/lib/kerntun/mode)" = smart ]; then
+		down
+	else
+		say "not restoring direct access; use kerntun-up down to release protection"
+	fi
+	exit 1
+}
 
 if [ "${1:-}" = down ]; then
 	down
 	exit
 fi
-# An interrupted teardown may have left the namespace behind.
-[ -e /run/netns/physical ] && down
-# The network cards: every netdev with a device behind it.
-cards=$(for d in /sys/class/net/*; do [ -e "$d/device" ] && echo "${d##*/}"; done)
+set -e
+trap 'fail "line $LINENO: $BASH_COMMAND"' ERR
 modprobe kerntun || fail "modprobe kerntun"
-ip netns add physical || fail "ip netns add physical"
+[ -e /run/netns/physical ] || ip netns add physical || fail "ip netns add physical"
 # -Z: at boot this may create /run/NetworkManager before NetworkManager does, and SELinux only
 # lets it read its own label.
 mkdir -pZ /run/systemd/system/{NetworkManager,wpa_supplicant}.service.d /run/NetworkManager/conf.d /run/udev/rules.d
@@ -81,22 +101,20 @@ enabled=false
 EOF
 systemctl daemon-reload
 systemctl stop NetworkManager wpa_supplicant
-# A wireless netdev cannot change netns alone: it moves with its phy.
-for d in $cards; do
-	[ -e "/sys/class/net/$d/phy80211" ] || ip link set "$d" netns physical || fail "moving $d into physical"
-done
-for p in $(iw phy 2>/dev/null | awk '/^Wiphy/ { print $2 }'); do
-	iw phy "$p" set netns name physical || fail "moving $p into physical"
-done
 printf 'SUBSYSTEM=="net", ACTION=="add", TEST=="device", TEST!="phy80211", RUN+="/usr/sbin/ip link set $name netns physical"\nSUBSYSTEM=="ieee80211", ACTION=="add", RUN+="/usr/sbin/iw phy $name set netns name physical"\n' >"$rule"
 udevadm control --reload
+# Reuse a surviving namespace without ever moving its interfaces back to init.
+for d in /sys/class/net/*; do
+	[ -e "$d/device" ] && [ ! -e "$d/phy80211" ] || continue
+	ip link set "${d##*/}" netns physical || [ ! -e "$d" ] || fail "moving $d into physical"
+done
+for p in /sys/class/ieee80211/*; do
+	[ -e "$p" ] || continue
+	iw phy "${p##*/}" set netns name physical || [ ! -e "$p" ] || fail "moving $p into physical"
+done
 systemctl start NetworkManager || fail "starting NetworkManager in physical"
-say "waiting for the network in physical"
-cn_dns=$(sed -n 's/^cn_dns = "\([^"]*\)"/\1/p' /etc/kerntun/client.toml)
-wait_for 60 in_physical ping -c1 -W1 "$cn_dns" || fail "no connectivity in physical"
-say "physical is online: $(in_physical ip -4 route get "$cn_dns" | head -1)"
+wait_for 60 in_physical ip -4 route get "$(sed -n 's/^server = "\([^"]*\)"/\1/p' /etc/kerntun/client.toml)" || fail "no route to server"
 
 systemctl start kerntun-client || fail "kerntun did not connect"
-check "CN site direct (www.baidu.com)" curl -s -m 8 -o /dev/null https://www.baidu.com
-check "foreign site through the tunnel (www.google.com)" curl -s -m 8 -o /dev/null https://www.google.com
+nft destroy table inet kerntun_start
 say "kerntun is up (stop: sudo kerntun-up down)"

@@ -1,0 +1,9 @@
+[Unit]
+Description=Release kerntun protection and restore ordinary networking
+Conflicts=kerntun-up.service kerntun-client.service
+After=kerntun-up.service kerntun-client.service kerntun-guard.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kerntun-up --service down
+ExecStartPost=-systemctl reset-failed kerntun-up.service

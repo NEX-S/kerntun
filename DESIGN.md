@@ -8,7 +8,7 @@ kerntun 是一台 Fedora 客户端与一台 VPS 之间的三层加密隧道。�
 - 隧道层不做拥塞控制、不补包、不双发。客户端在 kt0 上、服务端在 WAN 和每个客户端的 kt 设备上用 cake 按配置带宽整形；TCP 承载用模块自带的固定速率拥塞控制；拥塞由内层 TCP 自己处理。
 - 外观只靠真协议加真网站，不做填充或掩护流量，不用 REALITY。TLS 1.3 用 X25519MLKEM768；不开 0-RTT，因为它会让内层包可被重放。
 - 线上的人为规律要尽量小：没有时间驱动的重连，没有固定节拍的心跳。QUIC 连接只负责握手和认证，之后约 30 秒空闲自然过期，五元组上只剩内核会话自己的包。
-- fail-closed：没有可用会话时 kt0 回 ICMP 不可达，不回落到直连。开机到 `kerntun-up` 完成之前不在此列。
+- 全局模式没有业务直连旁路。启动屏障安装后，初始化失败不会恢复普通网络；无可用会话时 kt0 回 ICMP 不可达。保护不追溯开机早期或手动启动之前的流量。
 - 没有 status 命令：切换和故障写日志，计数看 `ip -s link`。
 
 ## 1. 总体结构
@@ -21,7 +21,7 @@ kerntun 是一台 Fedora 客户端与一台 VPS 之间的三层加密隧道。�
 │        ▼                                      │   │                                   │
 │ kt0 (kerntun, MTU 1280, cake <up>) ────────┼──▶│ 外层 UDP/TCP socket（守护进程在   │──▶ ISP ──▶ VPS
 │ kerntun 守护进程：握手、genetlink、DNS、切换    │   │ 这里创建，交给内核）              │
-│ 私网段[+CN] 直连路由 → kv0 ══ veth ════════════┼──▶│ kv1 → forward(@direct4) → NAT     │──▶ LAN / ISP（直连）
+│ 仅智能模式：直连路由 → kv0 ══ veth ═════════╪══▶│ kv1 → forward(@direct4) → NAT     │──▶ LAN / ISP（直连）
 └──────────────────────────────────────────────┘   └───────────────────────────────────┘
 
 服务端（VPS，单 netns）
@@ -29,9 +29,9 @@ UDP/TCP 443 ── kerntun 守护进程：quic-go/http3 + net/http 静态站，�
 内核会话 ──▶ kt-<客户端>（cake <down>）──▶ forward / masquerade ──▶ WAN
 ```
 
-两种模式都把物理网卡移进 `physical` netns，init 里不再有物理网卡，只能经 kt0 或通往 physical 的 veth 出去：
-- **全局**：私网段和服务器地址直连，其余全部走隧道。
-- **智能**：再加 CN 前缀直连；名单内的域名用国内 DNS 直接解析。
+两种模式都把物理网卡移进 `physical` netns：
+- **全局**：不建立直连 veth。应用只能通过 kt0 向外发送 IPv4，无法直达家庭 LAN 或通过物理接口 SSH 到 VPS；外层握手使用 physical 中自己的 socket。
+- **智能**：另建 veth，私网、服务器地址和 CN 前缀直连；名单内的域名用国内 DNS 解析。
 
 ## 2. 内核模块 kerntun.ko
 
@@ -53,7 +53,7 @@ UDP/TCP 443 ── kerntun 守护进程：quic-go/http3 + net/http 静态站，�
 结构在 `kmod/kerntun.h`（`kt_session`、`kt_dev`）和 `kmod/uapi.h`（`kt_dir_keys`）。
 
 - 会话持有用户态交来的 socket（file 引用直到会话释放）、两个方向的密钥（AES-GCM 密钥、IV，UDP 另有头保护密钥和连接 ID）、`tx_seq` 和 `rx_packets`/`rx_lost` 计数。承载由 socket 类型决定。
-- UDP 会话：对端地址放在一个 `atomic64` 里，随通过认证的包更新；另有 dst 缓存、重放窗口、回包定时器和保活定时器。TCP 会话：strparser，以及已加密、按记录号排队的 `tx_queue`、正在攒包的 `tx_tail` 和队首的部分写入偏移。
+- UDP 会话：对端地址放在一个 `atomic64` 里，随通过认证的包更新；另有 dst 缓存、重放窗口、回包定时器和保活定时器。TCP 会话：strparser，以及已加密、按记录号排队的 `tx_queue`和正在攒包的 `tx_tail`。
 - **会话表**：一个设备可同时有多个会话。先建后切时新旧会话并存，旧会话只收不发，直到用户态删除它。
 - **follow**：设备默认 follow：每解密一个含数据的包，就把 `tx` 设为该会话（只在变化时写）。服务端一直如此，所以总是从客户端正在用的那条承载回包。客户端每次 `DEV_SET` 选中会话后不再 follow，否则先建后切时，旧会话收到的回包会把 `tx` 拉回旧会话。
 - **共享 UDP socket**：服务端所有会话共用 443 端口的 UDP socket。
@@ -95,7 +95,7 @@ UDP/TCP 443 ── kerntun 守护进程：quic-go/http3 + net/http 静态站，�
   3. 设置 `sk_user_data`；替换 `sk_data_ready`、`sk_write_space`、`sk_state_change` 和 proto 的 `release_cb`。
   4. strparser 的 `parse_msg` 读 5 字节头，要求 `17 03 03`、长度不超过 2^14+256，返回 `5 + len`。接管时 socket 里可能已有数据，立刻驱动一次。
 - **接收**：nonce = `rx.iv ⊕ rx_seq++`，AAD = 5 字节头。解密后去掉尾部的 0，最后一个非 0 字节必须是 `0x17`，其余是首尾相接的若干个 IPv4 包，按 IP 首部的总长度字段切分（不需要额外分帧），逐个送入内层；最后一个包原地交付，前面的包各复制一份。任何失败 → 会话 `DEAD`（`EBADMSG`）。模块不主动关 socket：守护进程 `SESSION_DEL` 释放最后一个 file 引用时才关闭。TCP 有序，不需要重放窗口。
-- **发送（记录合并）**：距上一条记录已满 2 ms 的稀疏流量维持一包一记录、立即封发，不加任何延迟；密集流量把内层包追加进未密封的队尾缓冲 `tx_tail`（内层字节上限 16 KB，即一条满 TLS 记录），攒满或 2 ms 定时器到期就封成一条记录 `17 03 03 len | AEAD(内层包… | 0x17) | tag`，nonce = `tx.iv ⊕ tx_seq++`，放进 `tx_queue`；缓冲分配失败回退到立即封。于是线上记录尺寸和真实 HTTPS 一样随负载变化：批量下载以 16 KB 记录为主，不再暴露内层 MTU，也没有"上传方向全是 62 字节微记录"（内层 TCP ACK 逐包成记录）的指纹。用量上限同 UDP。socket 没被用户态占用时，在 `sk_lock.slock` 下用 `skb_send_sock_locked` 从队首写；被占用时由替换的 `release_cb` 来写。部分写入记下 `tx_head_off`，下次接着写。已分配记录号的记录一律不能丢，否则对端的 `rx_seq` 会错位；只有会话死掉时才清空队列。
+- **发送（记录合并）**：距上一条记录已满 2 ms 的稀疏流量维持一包一记录、立即封发，不加任何延迟；密集流量把内层包追加进未密封的队尾缓冲 `tx_tail`（内层字节上限 16 KB，即一条满 TLS 记录），攒满或 2 ms 定时器到期就封成一条记录 `17 03 03 len | AEAD(内层包… | 0x17) | tag`，nonce = `tx.iv ⊕ tx_seq++`，放进 `tx_queue`；缓冲分配失败回退到立即封。于是线上记录尺寸和真实 HTTPS 一样随负载变化：批量下载以 16 KB 记录为主，不再暴露内层 MTU，也没有"上传方向全是 62 字节微记录"（内层 TCP ACK 逐包成记录）的指纹。用量上限同 UDP。socket 没被用户态占用时，在 `sk_lock.slock` 下用 `skb_send_sock_locked` 从队首写；被占用时由替换的 `release_cb` 来写。部分写入后，队首 skb 只保留尚未发送的字节。已分配记录号的记录一律不能丢，否则对端的 `rx_seq` 会错位；只有会话死掉时才清空队列。
 - **流控**：用户态把 `TCP_NOTSENT_LOWAT` 设为 128 KB，满载时短写是常态。短写或 `-EAGAIN` 时 `netif_stop_queue(kt)`，此时内核已经置了 `SOCK_NOSPACE`，之后会调 `sk_write_space`，在那里（经 workqueue）继续写，队列写空后 `netif_wake_queue`。模块不要自己比较 notsent 的大小：那样不会置这一位，`sk_write_space` 就永远不会来。效果是积压回到 kt 上的 cake，由它做主动队列管理，而不是堆在 socket 缓冲里。
 - **断开**：`sk_state_change` 发现连接不在已建立状态时，会话 `DEAD`（记录 `sk_err`）。`tx` 指针不清空，由发送路径检查会话状态，避免与收包路径改写 `tx` 竞争。
 - **保活与超时**全用 socket 选项（§4.3）。
@@ -212,7 +212,7 @@ QUIC 只负责握手和认证。交接后 quic-go 没有自己的数据要发，
 
 **重启**：启动步骤全部幂等（kt0 和 veth 已存在就沿用，地址用 `replace`，直连路由在一个 `ip -batch` 里先清后装，nft 表在一个事务里 add/delete/重新定义——Debian 12 的 nftables 没有 `destroy`）。新进程建好会话并 `DEV_SET` 后删掉其余会话；服务端的旧会话在 90 秒无包后收割。所以客户端重启只让隧道停顿几秒。
 
-**reload**（SIGHUP）只重新应用模式（§7），不动隧道和会话。
+**reload**（SIGHUP）只更新直连旁路和 DNS（§7），不重设 kt0 的地址、默认路由或 CAKE 队列，也不替换会话。
 
 **服务端**：每次认证成功就 `SESSION_NEW`；每秒检查发现会话 `DEAD` 时 `SESSION_DEL`（UDP 由内核的 90 秒无包判定驱动，TCP 由 socket 状态驱动）。
 
@@ -231,32 +231,32 @@ nft 表 `inet kerntun`（`net.go`）：
 
 ### 6.2 客户端：physical netns（`kerntun-up`）
 
-整个布局由 `kerntun-up`（`up.sh`）在运行时建立，全部写在 `/run`。`kerntun-up.service` 拥有布局、NetworkManager 和客户端的生命周期；`down` 或重启都回到原来的网络。`systemctl enable kerntun-up` 后开机执行同样的启动和自检，但启动前和失败回滚后仍是普通直连。
+网络布局在运行时建立，临时配置写在 `/run`。开机启用时，`kerntun-guard.service` 排在 `network-pre.target` 之前；手动启动时，先装同一道屏障。保护从规则成功安装起算，不包括 initramfs 早期联网。
 
-`kerntun-up` 命令是这个单元的 CLI 前端：启动后打印本次 `kerntun-up` 和 `kerntun-client` 的日志；单元用 `--service` 执行脚本主体，网络切换让终端或 SSH 掉线也不会中断它。上次拆除被打断、physical 还在时，先完成回滚。
+`kerntun-up` 启动 systemd 单元并打印本次日志；SSH 掉线不会中断启动。重试时复用已有的 physical，不为重建而把网卡暂时移回 init。
 
 **启动路径：**
-1. 找出所有有物理设备的网卡（有线和 Wi-Fi）。
-2. `modprobe kerntun`，`ip netns add physical`。
+1. 在 init 用 nftables 限制 IPv4/IPv6 出站和转发，暂不允许经物理网卡送出普通 IP 业务。
+2. `modprobe kerntun`，创建或复用 physical。
 3. 写 `/run` 下的 drop-in，让 NetworkManager 和 wpa_supplicant 跑在 physical 里；NM 另加 `ReadOnlyPaths=/sys`，进入不用 udev 的模式。目录用 `mkdir -Z` 建：开机时脚本可能先于 NM 建出 `/run/NetworkManager`，普通 `mkdir` 给的 SELinux 标签 NM 读不了。
 4. 写 NM 配置：不碰 init 的 resolved、共用的 `/etc/resolv.conf` 和主机名（`dns=default` 不能省：resolv.conf 指向 resolved 的 stub 时，NM 会自动选 `systemd-resolved`，把 ISP 的 DNS 按 ifindex 推进 init）；DHCP 不发主机名；不接管 kv1；关闭连通性检查。
-5. 停掉 NM 和 wpa_supplicant，把有线网卡和 Wi-Fi 的整个 phy 移进 physical，再启动 NM。运行中新插入的网卡由 `/run/udev/rules.d/90-kerntun.rules` 移入。
-6. physical 里 ping 通 `cn_dns` 后启动 `kerntun-client`。它是 `Type=notify`：第一个隧道会话建立后才 `READY=1`，30 秒内没连上算失败；失败时自动重启。
-7. 自检：国内站直连、国外站走隧道。任一步失败都执行 `down`。
+5. 停掉 NM 和 wpa_supplicant，先装热插拔 udev 规则，再把有线网卡和 Wi-Fi 的整个 phy 移进 physical，重启 NM。
+6. physical 出现到 VPS 的 IPv4 路由后启动客户端。第一个会话认证成功才通知 systemd 就绪，随后移除启动屏障，由命名空间隔离出口。不访问第三方网站做启动判断。
+7. 启动失败时，全局保留屏障和已建立的隔离；智能恢复原网络。
 
-单元不声明对 NetworkManager 的 Wants/After：ExecStop 最后要启动 NM，声明依赖会让两个 job 互相等待。也不设启动超时：oneshot 默认没有，脚本里的每个等待都有上限，而超时杀掉脚本会跳过回滚。`down` 把网卡交还 init 里的 NM 后就返回，不等它重新联网。
+显式执行 `sudo kerntun-up down`（或在桌面选「关闭」）会启动 `kerntun-down.service`，解除隔离并恢复普通网络。启动失败后也用同一入口；仅停止客户端进程不等同于解除保护。
 
 **守护进程**（init ns）：建 kt0（已存在就沿用，内核里的会话还在），地址 `10.99.0.<n> peer 10.99.0.1`，默认路由指向 kt0，按 `up` 挂 cake，不给 IPv6。外层 socket 由 `inPhysical` 建在 physical 里：在一个锁定线程、用完即弃的 goroutine 里 `setns`，不解锁线程，goroutine 结束时运行时销毁它，切换过 ns 的线程不会留下。
 
 **全局模式不泄漏，还要求 init 里**：没有别的 VPN 的 `~.` 路由域（如 wg0、Tailscale）和全局 `DNS=`，resolved 设 `LLMNR=no`、`MulticastDNS=no`；chrony 不用 DHCP 给的 NTP（去掉 `sourcedir /run/chrony-dhcp`）；GeoClue 关闭 `[wifi]`。
 
-**LAN 访问**：私网段始终直连（§6.3）；要看 ARP/MAC 时用 `sudo ip netns exec physical <命令>`，里面解析域名仍走 init 的 resolved，所以强制门户要用 IP 打开。
+**边界**：这里保护普通应用经受管网卡的出站路径，不是浏览器匿名保证。具有进入 physical 权限的进程、独立出口及接管前的流量不在此保证内。
 
 ### 6.3 客户端：直连旁路
 
-一对 veth：`kv0` 在 init（10.98.0.2/30），`kv1` 在 physical（10.98.0.1/30）。
+仅智能模式有这对 veth：`kv0` 在 init（10.98.0.2/30），`kv1` 在 physical（10.98.0.1/30）。切回全局时先删除这对设备，已打开的连接也不能继续使用旧出口。
 
-**直连前缀** = 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16，加上服务器地址 /32（隧道重启时到它的 SSH 不断）；智能模式再加 china-operator-ip 的 CN 前缀。路由和 nft 集合用同一份前缀生成。
+**直连前缀** = 三个 RFC 1918 地址段、服务器 /32 和 china-operator-ip 的 CN 前缀。路由和 nft 集合用同一份前缀生成。先装过滤规则，再接通 veth。
 
 - **init 里**：直连前缀经 kv0 的路由（`proto 98`）装在 main 表，靠最长前缀匹配：隧道的 peer 路由（10.99.0.1）、podman/docker/libvirt 网桥等更具体的路由自动优先，其余落到 `default dev kt0`。放进单独的表再用 `ip rule` 先查的话，10/8 会抢走隧道 DNS 和本机网桥的流量。
 - **physical 里**（`ip netns exec physical nft`，开转发）：从 kv1 进来的只转发源为 10.98.0.2、目的在直连集合里的包，其余丢弃；回程放行；出去做 masquerade；kv1 不能访问 physical 本身。这是唯一执法点：init 里用 raw socket 或 `SO_BINDTODEVICE` 发到 kv0 的非直连包一律在这里丢弃。
@@ -268,26 +268,26 @@ nft 表 `inet kerntun`（`net.go`）：
 
 客户端不做 DoH/DoT：家宽到 VPS 这一段在隧道里，VPS 到公共解析器这一段由 VPS 上的 unbound 用 DoT 加密（`deploy.sh` 配置：监听 10.99.0.1，只许 10.99.0.0/24，转发到 1.1.1.1 和 8.8.8.8 的 853 端口）。
 
-**全局模式**：守护进程只用 `resolvectl` 把 kt0 的 DNS 设为 `dns`（默认 10.99.0.1），路由域 `~.`，关 LLMNR 和 mDNS。init 里只有 kt0 能出网，ISP 下发的 DNS、搜索域、LLMNR、`.local` 查询在结构上都没有出口。这些是运行时设置，守护进程死掉也不影响；隧道断开时查询只会超时。
+**全局模式**：不读智能名单，不启用分流 DNS 监听器。用 `resolvectl` 把 kt0 的 DNS 设为 `dns`（默认 10.99.0.1），路由域 `~.`，在该链路上关闭 LLMNR 和 mDNS。隧道不可用时不会改用物理接口上的 DNS。
 
 **智能模式**：守护进程把 kt0 的 DNS 设为 `dns.go` 的转发器。
 - 在 kt0 自己的地址（如 10.99.0.2:53）上监听 UDP 和 TCP。不用 127.x，因为 resolved 不缓存来自 127/8 的回答。
 - 只解析问题段的名字，按标签从长到短查名单（felixonmars 的 `accelerated-domains.china.conf`）：命中就转发到 `cn_dns`（默认 223.5.5.5，在 CN 前缀里，直连）；否则转发到 `dns`，经隧道到 VPS 的 unbound。境外域名从不以明文离开本机，也从不经过国内解析器。
 - 原样转发字节，保留 ID、EDNS 和 TC 位；TCP 查询用 TCP 转发；上游出错回 SERVFAIL；不缓存，不交叉回退。
-- 转发器两种模式都在运行，只有智能模式让 resolved 用它，所以切换模式不用重启进程。
+- 进入智能模式先启动转发器，再通知 resolved；切回全局时先撤销直连，再取消在途查询、关闭监听器并更新 resolved。
 
-**模式**存在 `/var/lib/kerntun/mode`（`smart` 或 `global`，所有人可读）。`kerntun-mode@smart.service` / `kerntun-mode@global.service` 写入它，再 `systemctl try-reload-or-restart kerntun-client`；隧道关着时，它还经 `Wants=`/`Before=` 在写完之后拉起 `kerntun-up`。客户端收到 SIGHUP 后在单独的 goroutine 里重跑 `setupClient`，所以正在重连时也立即生效：直连路由在一个 `ip -batch` 里换掉，nft 表原子替换，`resolvectl` 改 DNS 并清缓存。隧道和会话不动；客户端没在运行时只改文件。
+**模式**存在 `/var/lib/kerntun/mode`（`smart` 或 `global`）。模式单元写入后触发 reload，隧道关着时也会拉起启动单元。重新应用模式不等待握手；系统 DNS 在出口切换之后更新并清缓存，现有隧道会话不变。
 
-**名单**：`accelerated-domains.china.conf` 和 `china.txt` 放在 `/var/lib/kerntun/`，由 `install.sh` 让 VPS 下载再经 SSH 取回（隧道建立前家宽常常连不上 GitHub）。守护进程启动时读入域名名单，每次应用智能模式时读 `china.txt`；文件缺失或损坏就报错退出。
+**名单**：`install.sh` 经 VPS 取得两份名单并放入 `/var/lib/kerntun/`。只在应用智能模式时读取 `china.txt`，启动分流 DNS 时读取 `accelerated-domains.china.conf`。
 
 ### 7.1 桌面控制
 
 没有自己的控制服务：扩展直接用 systemd 的 D-Bus 接口，授权由一条 polkit 规则给出。菜单三选一：全局、智能、关闭；开关本身在开和关之间切换，开时用当前模式。
 - **全局 / 智能**：`StartUnit("kerntun-mode@<模式>.service", "replace")`。开着时只换模式；关着时就按这个模式开启。
-- **关闭**：`StopUnit("kerntun-up.service", "replace")`，再 `ResetFailedUnit`：stop 清不掉一次失败的启动，不清的话面板会一直显示失败。
+- **关闭**：启动 `kerntun-down.service`，无论先前启动是否成功都显式释放保护。
 - 调用都立即返回，job 由 systemd 执行，不因调用方退出而取消。
 - **状态**：订阅 `kerntun-up.service` 和 `kerntun-client.service` 单元对象的 `ActiveState`（`PropertiesChanged`，没有轮询）。`kerntun-up` 决定开、关、启动中、停止中和失败；只有它 active 时客户端没在运行才算失败。模式读 `/var/lib/kerntun/mode`，用文件监视跟踪。CLI、开机启动和扩展看到的是同一份 systemd 状态。
-- **授权**：`/etc/polkit-1/rules.d/kerntun.rules` 只给本地活动会话的用户放行 `org.freedesktop.systemd1.manage-units`，单元只能是 `kerntun-up.service`、`kerntun-mode@smart.service`、`kerntun-mode@global.service`。不暴露 PSK、pin 或任意命令执行。
+- **授权**：polkit 只允许本地活动会话管理 up、down 和两个模式单元。不暴露 PSK、pin 或任意命令执行。
 
 `extension/` 是 GNOME Shell 50 的 Quick Settings 扩展 `kerntun@nex-s.github.io`：顶栏的盾形图标、一个开关、全局/智能/关闭三个菜单项和状态副标题。图标是扩展内 `icons/` 下的 `-symbolic` SVG，和 Adwaita 的盾一样用 16 px 画布、2 px 墙和 1 px 间隙，内部填充表示走隧道的流量：全局实心、智能半实心、关闭空心，失败是带"!"的空心盾；启动和停止中把要去的状态调暗。Shell 会给 symbolic SVG 的所有 `path` 强制填充前景色，所以墙必须是 `fill-rule="evenodd"` 的环形路径，用 `stroke` 画的线框会被填成实心。
 
@@ -309,7 +309,7 @@ nft 表 `inet kerntun`（`net.go`）：
   - 不给地址就分配下一个空闲的 `10.99.0.x`，不给名字就用主机名；服务端以 `clients/<地址>.toml` 注册 PSK，重跑不换地址和 PSK。
   - 装 DKMS 模块、服务端编译好的 `kerntun`、`kerntun-up`、systemd 单元、polkit 规则、两份名单和 `client.toml`；没有模式文件时写入 `smart`。重跑保留模式、`cn_dns`、`dns` 和开机自启。
   - 以当前用户装 GNOME 扩展；Shell 只在登录时加载扩展代码，所以首次安装和升级后要重新登录。
-- **使用**：`sudo kerntun-up` 启动，`sudo kerntun-up down` 停止，`sudo systemctl enable kerntun-up` 开机自启；开关和模式也可在 Quick Settings 里操作。服务器地址始终直连，VPN 开着时也能重跑两个脚本。
+- **使用**：`sudo kerntun-up` 启动，`sudo kerntun-up down` 停止并恢复普通网络，`sudo systemctl enable kerntun-up` 开机自启；开关和模式也可在 Quick Settings 里操作。依赖直连 VPS 的 SSH 维护请在智能模式下进行。
 - **多设备**：每台设备各跑一次 `install.sh`，各有地址和 PSK；服务端为每台建 `kt-<地址最后一段>`。
 - **有域名时**：服务端证书和 `client.toml` 的 `sni`（证书上的名字，install.sh 写入 `<VPS_IP>.nip.io`）一起换成它；客户端仍只认钉住的公钥。
 

@@ -62,62 +62,71 @@ func readLines(path string) ([]string, error) {
 	return lines, nil
 }
 
-// setupClient sets up kt0, the direct bypass and DNS for the mode in modeFile. It
-// is idempotent: the client runs it at start and again for each reload.
-func setupClient(cfg *ClientConfig) (int, error) {
+func (c *client) applyMode() error {
 	mode, err := os.ReadFile(modeFile)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	// Private ranges and the server itself (SSH to it must survive a tunnel restart),
-	// plus china.txt in smart mode.
-	direct := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", cfg.Server.String() + "/32"}
-	dns := cfg.DNS.String()
-	if strings.TrimSpace(string(mode)) == "smart" {
-		china, err := readLines(chinaFile)
-		if err != nil {
-			return 0, err
+	smart := strings.TrimSpace(string(mode)) == "smart"
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return err
+	}
+	var hasTunnel, hasBypass bool
+	for _, ifc := range ifaces {
+		hasTunnel = hasTunnel || ifc.Name == "kt0"
+		hasBypass = hasBypass || ifc.Name == "kv0"
+	}
+	// Unplug the direct path before touching the tunnel, resolver or routes.
+	// Deleting the veth pair also removes the routes that refer to it.
+	if !smart && hasBypass {
+		if err := sh("ip link del kv0"); err != nil {
+			return err
 		}
-		direct = append(direct, china...)
-		dns = cfg.Address.String()
 	}
-
-	for _, l := range [][2]string{{"kt0", "type kerntun"}, {"kv0", "type veth peer name kv1 netns physical"}} {
-		if _, err := net.InterfaceByName(l[0]); err != nil {
-			if err := sh("ip link add " + l[0] + " " + l[1]); err != nil {
-				return 0, err
+	if c.ifindex == 0 {
+		if !hasTunnel {
+			if err := sh("ip link add kt0 type kerntun"); err != nil {
+				return err
 			}
 		}
+		if err := sh("sysctl -w net.ipv6.conf.kt0.disable_ipv6=1",
+			"ip addr replace "+c.cfg.Address.String()+" peer "+serverInner+" dev kt0",
+			"ip link set kt0 up", "ip route replace default dev kt0"); err != nil {
+			return err
+		}
+		if err := cake("kt0", c.cfg.Up); err != nil {
+			return err
+		}
+		if c.ifindex, err = ifindex("kt0"); err != nil {
+			return err
+		}
 	}
-	// No IPv6 inside the tunnel; otherwise kt0 autoconfigures a link-local
-	// address and sends router solicitations into it.
-	err = sh("sysctl -w net.ipv6.conf.kt0.disable_ipv6=1",
-		"ip addr replace "+cfg.Address.String()+" peer "+serverInner+" dev kt0",
-		"ip link set kt0 up",
-		"ip route replace default dev kt0",
-		"ip addr replace 10.98.0.2/30 dev kv0",
-		"ip link set kv0 up",
-		"ip -n physical addr replace 10.98.0.1/30 dev kv1",
-		"ip -n physical link set kv1 up",
-		"ip netns exec physical sysctl -w net.ipv4.ip_forward=1",
-		"resolvectl dns kt0 "+dns, "resolvectl domain kt0 ~.", "resolvectl llmnr kt0 no", "resolvectl mdns kt0 no",
-		"resolvectl flush-caches")
-	if err != nil {
-		return 0, err
+	dns := c.cfg.DNS
+	if smart {
+		if err := setupBypass(c.cfg, hasBypass); err != nil {
+			return err
+		}
+		if c.stopDNS == nil {
+			if c.stopDNS, err = startDNS(c.cfg); err != nil {
+				return err
+			}
+		}
+		dns = c.cfg.Address
+	} else if c.stopDNS != nil {
+		c.stopDNS()
+		c.stopDNS = nil
 	}
-	if err := cake("kt0", cfg.Up); err != nil {
-		return 0, err
-	}
+	return sh("resolvectl dns kt0 "+dns.String(), "resolvectl domain kt0 ~.",
+		"resolvectl llmnr kt0 no", "resolvectl mdns kt0 no", "resolvectl flush-caches")
+}
 
-	// One batch, so that a reload swaps the direct routes without a gap.
-	var routes strings.Builder
-	routes.WriteString("route flush proto 98\n")
-	for _, p := range direct {
-		fmt.Fprintf(&routes, "route replace %s via 10.98.0.1 dev kv0 proto 98\n", p)
+func setupBypass(cfg *ClientConfig, exists bool) error {
+	china, err := readLines(chinaFile)
+	if err != nil {
+		return err
 	}
-	if err := run(routes.String(), "ip -batch -"); err != nil {
-		return 0, err
-	}
+	direct := append([]string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", cfg.Server.String() + "/32"}, china...)
 	nft := fmt.Sprintf(`add table inet kerntun
 delete table inet kerntun
 table inet kerntun {
@@ -135,9 +144,26 @@ table inet kerntun {
 }
 `, strings.Join(direct, ", "))
 	if err := run(nft, "ip netns exec physical nft -f -"); err != nil {
-		return 0, err
+		return err
 	}
-	return ifindex("kt0")
+	if !exists {
+		if err := sh("ip link add kv0 type veth peer name kv1 netns physical"); err != nil {
+			return err
+		}
+	}
+	err = sh("ip addr replace 10.98.0.2/30 dev kv0",
+		"ip -n physical addr replace 10.98.0.1/30 dev kv1",
+		"ip netns exec physical sysctl -w net.ipv4.ip_forward=1",
+		"ip -n physical link set kv1 up", "ip link set kv0 up")
+	if err != nil {
+		return err
+	}
+	var routes strings.Builder
+	routes.WriteString("route flush proto 98\n")
+	for _, p := range direct {
+		fmt.Fprintf(&routes, "route replace %s via 10.98.0.1 dev kv0 proto 98\n", p)
+	}
+	return run(routes.String(), "ip -batch -")
 }
 
 // inPhysical runs f on a thread in the physical netns; sockets it creates stay there.

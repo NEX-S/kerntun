@@ -34,21 +34,21 @@ static void kt_tcp_flush(struct kt_session *s)
 		return;
 	}
 	while ((skb = skb_peek(&s->tx_queue))) {
-		n = skb_send_sock_locked(sk, skb, s->tx_head_off, skb->len - s->tx_head_off);
+		n = skb_send_sock_locked(sk, skb, 0, skb->len);
 		if (n < 0 && n != -EAGAIN) {
 			kt_session_dead(s, -n);
 			__skb_queue_purge(&s->tx_queue);
 			return;
 		}
-		s->tx_head_off += max(n, 0);
-		if (s->tx_head_off < skb->len) {
+		if (n < (int)skb->len) {
+			if (n > 0)
+				skb_pull(skb, n);
 			/* the kernel has set SOCK_NOSPACE, sk_write_space will come */
 			netif_stop_queue(dev);
 			return;
 		}
 		__skb_unlink(skb, &s->tx_queue);
 		kfree_skb(skb);
-		s->tx_head_off = 0;
 	}
 	netif_wake_queue(dev);
 }

@@ -22,6 +22,7 @@ from() { [ "$(ncat --recv-only -w3 "$1" 7)" = "$2" ]; }                         
 answer() { [ "$(dig +short +time=2 +tries=1 @10.99.0.2 "$1")" = "$2" ]; }          # the smart-mode resolver answers $1 with $2
 decoy() { ns physical curl -sk "$@" https://203.0.113.1/ | grep -q "decoy site"; }
 wifi3() { [ "$(ns physical timeout 5 tcpdump -ni wifi0 -c3 "$1" 2>/dev/null | wc -l)" = 3 ]; } # 3 packets on wifi0 match $1
+no_packets() { local packets; packets=$(tcpdump -nr "$1" "$2") && [ -z "$packets" ]; }
 same_as_srv() { # nmap finds the same ports from here as from srv
 	local a=$(nmap -n -Pn "$@" 8.8.8.8 | grep -E '^[0-9]+/')
 	[ -n "$a" ] && [ "$a" = "$(ns srv nmap -n -Pn "$@" 8.8.8.8 | grep -E '^[0-9]+/')" ]
@@ -48,8 +49,7 @@ start_client() {
 # ---- set up ------------------------------------------------------------------------------------
 set -e
 mkdir -p "$T/bin" /var/lib/kerntun "$T/site"
-printf '114.114.114.114/32\n223.5.5.5/32\n' >/var/lib/kerntun/china.txt
-printf '#server=/off.test/114.114.114.114 # disabled upstream entry\nserver=/cn.test/114.114.114.114\n' >/var/lib/kerntun/accelerated-domains.china.conf
+mount -t tmpfs tmpfs /var/lib/kerntun
 printf '#!/bin/sh\necho "$*" >>%s/resolvectl.log\n' "$T" >"$T/bin/resolvectl"
 chmod +x "$T/bin/resolvectl"
 export PATH=$T/bin:$PATH
@@ -72,6 +72,10 @@ for a in physical,wifi0,192.0.2.2/24 physical,lan0,192.168.50.2/24 lan,eth0,192.
 	ip -n $n link set "$dev" up
 done
 ip -n physical route add default via 192.0.2.1
+ns physical sysctl -qw net.ipv6.conf.lan0.disable_ipv6=0
+ns lan sysctl -qw net.ipv6.conf.eth0.disable_ipv6=0
+ip -n physical -6 addr add 2001:db8:50::2/64 dev lan0 nodad
+ip -n lan -6 addr add 2001:db8:50::10/64 dev eth0 nodad
 ip -n c2phys route add default via 198.51.100.1
 ip -n srv route add default via 203.0.113.2
 ns isp sysctl -qw net.ipv4.ip_forward=1
@@ -96,6 +100,7 @@ PY
 ns isp iperf3 -s -D
 ns isp ncat -lk 0.0.0.0 7 -c 'echo $NCAT_REMOTE_ADDR' &
 ns lan ncat -lk 0.0.0.0 7 -c 'echo $NCAT_REMOTE_ADDR' &
+ns lan ncat -lu 192.168.50.10 17001 >/dev/null &
 ns isp python3 -I "$T/dns.py" 8.8.8.8 3.3.3.3 &
 ns isp python3 -I "$T/dns.py" 223.5.5.5 1.1.1.1 &
 
@@ -120,7 +125,10 @@ wait_for 10 'ns srv ss -lun | grep -q :443'
 ns srv python3 -I "$T/dns.py" 10.99.0.1 2.2.2.2 &
 ns physical tcpdump -nUi wifi0 -w "$T/wifi.pcap" 2>/dev/null &
 capture=$!
+ns lan tcpdump -nUi eth0 -w "$T/lan.pcap" 2>/dev/null &
+lan_capture=$!
 sleep 1
+ns physical ping -6 -c1 -W2 2001:db8:50::10 >/dev/null
 set +e
 
 # ---- global mode ---------------------------------------------------------------------------------
@@ -133,6 +141,7 @@ check "1. ping 8.8.8.8" 'ping -c2 -W2 8.8.8.8'
 sleep 1
 check "1. target sees the server WAN address (icmp)" 'tcpdump -nr "$T/icmp.pcap" "src 203.0.113.1 and dst 8.8.8.8" | grep -q .'
 check "1. target sees the server WAN address (tcp)" 'from 8.8.8.8 203.0.113.1'
+check "1. global DNS works without smart-mode lists" '[ "$(dig +short +time=2 +tries=1 @10.99.0.1 a.cn.test)" = 2.2.2.2 ]'
 
 # The QUIC connection idles out at 30s; the kernel heartbeats must keep the
 # session alive on both sides well past the 90s liveness timeout.
@@ -150,7 +159,10 @@ check "2. iperf3 download ${down} Mbit/s (want ~100: the server's bandwidth, bel
 check "2. iperf3 upload ${up} Mbit/s (want ~50: the client's up)" 'near $up 50'
 check "3. nmap -sS open and closed port as from srv" 'same_as_srv -sS -p 7,9'
 check "3. nmap -sU open and closed port as from srv" 'same_as_srv -sU -p 53,54'
-check "5. LAN host reachable, sees physical's LAN address" 'from 192.168.50.10 192.168.50.2'
+check "5. LAN echo is unreachable" '! ncat --recv-only -w2 192.168.50.10 7'
+check "5. dual-stack LAN is not a client IPv6 exit" '! ping -6 -p a1b2c3d4 -c1 -W1 2001:db8:50::10'
+# A normal UDP socket to the VPS has the same address and port as the tunnel.
+printf 'KT-PROBE' >/dev/udp/203.0.113.1/443
 # Only replies may enter a tunnel device: a datagram opened from the server's WAN side to the
 # client's inner address is dropped there.
 ip -n isp route add 10.99.0.2/32 via 203.0.113.1
@@ -231,11 +243,18 @@ check "8. kt0 without session: unreachable" 'ping -c1 -W1 8.8.8.8 2>&1 | grep -q
 ip link del kt0
 sleep 1
 kill $capture
-sleep 1
+kill $lan_capture
+wait $capture
+wait $lan_capture
 n=$(tcpdump -nr "$T/wifi.pcap" 2>/dev/null | wc -l)
 # What is left on the Wi-Fi veth once ARP and the tunnel's outer 5-tuple are removed:
 leaked=$(tcpdump -nr "$T/wifi.pcap" 'not arp and not (host 192.0.2.2 and host 203.0.113.1 and (tcp or udp) and port 443)' 2>/dev/null | wc -l)
 check "4. zero leak on the Wi-Fi veth ($n packets, all outer 5-tuple or ARP)" '[ $n -gt 100 ] && [ $leaked = 0 ]'
+check "4. ordinary UDP to the VPN endpoint was not sent directly" \
+  'no_packets "$T/wifi.pcap" "udp dst port 443 and udp[4:2] = 16 and udp[8:4] = 0x4b542d50"'
+check "4. working LAN link observed the underlay IPv6 control ping" 'tcpdump -nr "$T/lan.pcap" "icmp6[0] = 128" | grep -q .'
+check "4. no client TCP or marked IPv6 echo requests reached the LAN" \
+  'no_packets "$T/lan.pcap" "tcp dst port 7 or (icmp6[0] = 128 and ip6[64:4] = 0xa1b2c3d4)"'
 
 # ---- decoy ---------------------------------------------------------------------------------------
 check "7. https decoy" 'decoy'
@@ -248,6 +267,8 @@ ns isp nft add chain inet block f '{ type filter hook forward priority 0; }'
 ns isp nft add rule inet block f ip daddr 203.0.113.1 drop
 start_client global
 wait_for 10 'grep -q "connect udp" "$clog"'
+printf '114.114.114.114/32\n223.5.5.5/32\n' >/var/lib/kerntun/china.txt
+printf 'server=/cn.test/114.114.114.114\n' >/var/lib/kerntun/accelerated-domains.china.conf
 echo smart >/var/lib/kerntun/mode
 kill -HUP $client
 check "9. a reload applies while connecting: CN target direct (source = physical's address)" 'wait_for 5 "from 114.114.114.114 192.0.2.2"'
@@ -257,9 +278,25 @@ check "9. resolvectl pointed kt0 at the smart-mode resolver" 'grep -qx "dns kt0 
 check "9. foreign target through the tunnel" 'from 8.8.8.8 203.0.113.1'
 check "9. listed domain answered by the CN resolver" 'answer a.cn.test 1.1.1.1'
 check "9. other domain answered through the tunnel" 'answer a.example.org 2.2.2.2'
+check "9. LAN host in smart mode sees the physical address" 'from 192.168.50.10 192.168.50.2'
+exec 8>/dev/udp/192.168.50.10/17001
+ns lan timeout 3 tcpdump -ni eth0 -c1 'udp dst port 17001' >/dev/null 2>&1 &
+sniff=$!
+sleep .3
+printf before >&8
+check "9. connected UDP socket reaches LAN before switch" 'wait $sniff'
+tc qdisc change dev kt0 root cake bandwidth 41mbit
 echo global >/var/lib/kerntun/mode
 kill -HUP $client
 check "9. a reload back to global keeps the session: CN target through the tunnel" 'wait_for 5 "from 114.114.114.114 203.0.113.1" && [ $(grep -c "connected over" "$clog") = 1 ]'
+ns lan timeout 3 tcpdump -ni eth0 -c1 'udp dst port 17001' >/dev/null 2>&1 &
+sniff=$!
+sleep .3
+printf after >&8
+exec 8>&-
+check "9. pre-existing smart socket cannot keep its LAN bypass" 'wait $sniff; [ $? = 124 ]'
+check "9. smart DNS listener is no longer active" 'listeners=$(ss -Hlnut "src 10.99.0.2:53") && [ -z "$listeners" ]'
+check "9. reload leaves the live shaper untouched" 'tc qdisc show dev kt0 | grep -q "bandwidth 41Mbit"'
 
 # ---- teardown: the server's QUIC socket must survive losing its kernel hook, and the module must unload
 kill $client

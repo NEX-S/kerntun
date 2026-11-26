@@ -87,10 +87,8 @@ class KerntunToggle extends QuickMenuToggle {
         }
     }
 
-    // Stopping leaves a failed start failed; resetting it shows off again.
     _off() {
-        this._systemd('StopUnit', UP, 'replace');
-        this._systemd('ResetFailedUnit', UP);
+        this._systemd('StartUnit', 'kerntun-down.service', 'replace');
     }
 
     async _systemd(method, ...args) {

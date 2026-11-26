@@ -1,12 +1,12 @@
 [Unit]
 Description=kerntun network namespace and client
+Requires=kerntun-guard.service
+After=kerntun-guard.service
 
 [Service]
-# No Wants/After=NetworkManager: ExecStop starts NM, and a dependency would deadlock that job.
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/kerntun-up --service
-ExecStop=/usr/local/sbin/kerntun-up --service down
 
 [Install]
 WantedBy=multi-user.target

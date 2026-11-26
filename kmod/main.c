@@ -52,7 +52,7 @@ int kt_session_add(struct kt_dev *kt, struct kt_session *s)
 	if (err)
 		return err;
 	s->id = ++kt->last_id;
-	list_add_tail_rcu(&s->node, &kt->sessions);
+	list_add_tail(&s->node, &kt->sessions);
 	return 0;
 }
 
@@ -60,7 +60,7 @@ void kt_session_del(struct kt_session *s)
 {
 	struct kt_dev *kt = s->kt;
 
-	list_del_rcu(&s->node);
+	list_del(&s->node);
 	if (rcu_access_pointer(kt->tx) == s)
 		RCU_INIT_POINTER(kt->tx, NULL);
 	netif_wake_queue(kt->dev);

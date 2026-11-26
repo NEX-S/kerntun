@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -18,21 +21,17 @@ const (
 	dnsTimeout  = 5 * time.Second
 )
 
-// startDNS answers on kt0's own address, each query in its own goroutine, and
-// forwards it unchanged to cn_dns for listed domains and to dns, through the
-// tunnel, for everything else. Only smart mode points resolved at it; it runs in
-// both modes so that a reload can switch between them.
-func startDNS(cfg *ClientConfig) error {
+func startDNS(cfg *ClientConfig) (func(), error) {
 	lines, err := readLines(domainsFile)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	domains := map[string]bool{}
 	for _, line := range lines {
 		rest, ok := strings.CutPrefix(line, "server=/")
 		domain, _, ok2 := strings.Cut(rest, "/")
 		if !ok || !ok2 {
-			return fmt.Errorf("%s: bad line %q", domainsFile, line)
+			return nil, fmt.Errorf("%s: bad line %q", domainsFile, line)
 		}
 		domains[domain] = true
 	}
@@ -40,12 +39,14 @@ func startDNS(cfg *ClientConfig) error {
 	addr := net.JoinHostPort(cfg.Address.String(), "53")
 	pc, err := net.ListenPacket("udp", addr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
-		return err
+		pc.Close()
+		return nil, err
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 
 	// answer returns the reply to q, SERVFAIL when the upstream fails.
 	answer := func(network string, q []byte) []byte {
@@ -67,10 +68,10 @@ func startDNS(cfg *ClientConfig) error {
 			}
 			_, name, _ = strings.Cut(name, ".")
 		}
-		a, err := forward(network, upstream, q)
+		a, err := forward(ctx, network, upstream, q)
 		if err != nil {
 			log.Print(err)
-			a = append([]byte(nil), q...)
+			a = q
 			a[2] |= 0x80         // QR
 			a[3] = a[3]&0xf0 | 2 // RCODE SERVFAIL
 		}
@@ -78,15 +79,19 @@ func startDNS(cfg *ClientConfig) error {
 	}
 
 	go func() {
-		buf := make([]byte, 65535)
+		buffers := sync.Pool{New: func() any { return new([65535]byte) }}
 		for {
-			n, from, err := pc.ReadFrom(buf)
+			buf := buffers.Get().(*[65535]byte)
+			n, from, err := pc.ReadFrom(buf[:])
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			if err != nil {
 				log.Fatal(err)
 			}
-			q := append([]byte(nil), buf[:n]...)
 			go func() {
-				if _, err := pc.WriteTo(answer("udp", q), from); err != nil {
+				defer buffers.Put(buf)
+				if _, err := pc.WriteTo(answer("udp", buf[:n]), from); err != nil {
 					log.Print(err)
 				}
 			}()
@@ -95,11 +100,16 @@ func startDNS(cfg *ClientConfig) error {
 	go func() {
 		for {
 			c, err := l.Accept()
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			if err != nil {
 				log.Fatal(err)
 			}
 			go func() {
 				defer c.Close()
+				stop := context.AfterFunc(ctx, func() { c.Close() })
+				defer stop()
 				for {
 					c.SetDeadline(time.Now().Add(dnsTimeout))
 					q, err := readFramed(c)
@@ -110,7 +120,11 @@ func startDNS(cfg *ClientConfig) error {
 			}()
 		}
 	}()
-	return nil
+	return func() {
+		cancel()
+		pc.Close()
+		l.Close()
+	}, nil
 }
 
 func readFramed(r io.Reader) ([]byte, error) {
@@ -128,12 +142,14 @@ func writeFramed(w io.Writer, m []byte) error {
 	return err
 }
 
-func forward(network, upstream string, q []byte) ([]byte, error) {
-	c, err := net.DialTimeout(network, upstream, dnsTimeout)
+func forward(ctx context.Context, network, upstream string, q []byte) ([]byte, error) {
+	c, err := (&net.Dialer{Timeout: dnsTimeout}).DialContext(ctx, network, upstream)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
 	c.SetDeadline(time.Now().Add(dnsTimeout))
 	if network == "tcp" {
 		if err := writeFramed(c, q); err != nil {
@@ -144,7 +160,7 @@ func forward(network, upstream string, q []byte) ([]byte, error) {
 	if _, err := c.Write(q); err != nil {
 		return nil, err
 	}
-	buf := make([]byte, 65535)
-	n, err := c.Read(buf)
-	return buf[:n], err
+	// The UDP worker owns the full datagram buffer until the reply is sent.
+	n, err := c.Read(q[:cap(q)])
+	return q[:n], err
 }

@@ -1,0 +1,11 @@
+[Unit]
+Description=Block direct IP traffic during kerntun startup
+Wants=network-pre.target
+After=nftables.service
+Before=network-pre.target
+
+[Service]
+Type=oneshot
+# Starting a mode unit also pulls in the already-active up unit and its dependencies.
+ExecCondition=/bin/sh -c '! systemctl is-active --quiet kerntun-up.service'
+ExecStart=/usr/local/sbin/kerntun-up --guard

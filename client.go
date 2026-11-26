@@ -45,6 +45,7 @@ type client struct {
 	k       *kernel
 	ifindex int
 	psk     psk
+	stopDNS func()
 
 	cur, prev session        // prev.id == 0: none
 	until     time.Time      // prev is closed then
@@ -63,25 +64,21 @@ func runClient(path string) error {
 	if c.psk, err = parsePSK(cfg.PSK); err != nil {
 		return err
 	}
-	if c.ifindex, err = setupClient(cfg); err != nil {
-		return err
-	}
-	// A reload (mode switch) re-applies setupClient and leaves the tunnel alone. It
-	// has its own goroutine so that it applies at once, also while the loop below
-	// is busy reconnecting.
 	reload := make(chan os.Signal, 1)
 	signal.Notify(reload, syscall.SIGHUP)
+	defer signal.Stop(reload)
+	if err := c.applyMode(); err != nil {
+		return err
+	}
+	// Apply mode changes even while the transport loop is reconnecting.
 	go func() {
 		for range reload {
-			if _, err := setupClient(cfg); err != nil {
+			if err := c.applyMode(); err != nil {
 				log.Fatal(err)
 			}
 		}
 	}()
 	if c.k, err = openKernel(); err != nil {
-		return err
-	}
-	if err := startDNS(cfg); err != nil {
 		return err
 	}
 	if err := c.promote(c.connectAny(transportUDP)); err != nil {
@@ -287,11 +284,7 @@ func (c *client) connectUDP(ctx context.Context, s *session) (err error) {
 	if _, err = io.Copy(io.Discard, resp.Body); err != nil {
 		return err
 	}
-	err = withFD(udp, func(fd int) error {
-		var err error
-		s.id, err = c.k.sessionNew(c.ifindex, fd, keys, remote)
-		return err
-	})
+	s.id, err = c.k.installUDP(c.ifindex, udp, keys, remote)
 	if err != nil {
 		return err
 	}
@@ -334,6 +327,6 @@ func (c *client) connectTCP(ctx context.Context, s *session) (err error) {
 	if _, err = io.Copy(io.Discard, resp.Body); err != nil {
 		return err
 	}
-	s.id, err = installTCP(c.k, c.ifindex, tcp, keys, c.cfg.Up, c.cfg.Down)
+	s.id, err = c.k.installTCP(c.ifindex, tcp, keys, c.cfg.Up, c.cfg.Down)
 	return err
 }

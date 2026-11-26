@@ -177,24 +177,30 @@ func sockaddr(a netip.AddrPort) []byte {
 }
 
 // withFD runs f while c's file descriptor is guaranteed to stay open.
-func withFD(c syscall.Conn, f func(fd int) error) error {
+func withFD(c syscall.Conn, install func(fd int) (uint32, error)) (uint32, error) {
 	rc, err := c.SyscallConn()
 	if err != nil {
-		return err
+		return 0, err
 	}
-	var ferr error
-	if err := rc.Control(func(fd uintptr) { ferr = f(int(fd)) }); err != nil {
-		return err
+	var id uint32
+	if controlErr := rc.Control(func(fd uintptr) { id, err = install(int(fd)) }); controlErr != nil {
+		return 0, controlErr
 	}
-	return ferr
+	return id, err
+}
+
+func (k *kernel) installUDP(ifindex int, conn *net.UDPConn, keys *sessionKeys, remote netip.AddrPort) (uint32, error) {
+	return withFD(conn, func(fd int) (uint32, error) {
+		return k.sessionNew(ifindex, fd, keys, remote)
+	})
 }
 
 // installTCP sets the DESIGN 4.3 socket options on conn, for sending at tx and
 // receiving at rx Mbit/s, and hands it to the kernel. The caller closes conn
 // afterwards; the kernel keeps its own reference.
-func installTCP(k *kernel, ifindex int, conn *net.TCPConn, keys *sessionKeys, tx, rx int) (id uint32, err error) {
+func (k *kernel) installTCP(ifindex int, conn *net.TCPConn, keys *sessionKeys, tx, rx int) (uint32, error) {
 	tx, rx = tx*125000, rx*125000 // bytes per second
-	err = withFD(conn, func(fd int) error {
+	return withFD(conn, func(fd int) (uint32, error) {
 		for _, o := range []struct{ level, opt, val int }{
 			{unix.SOL_SOCKET, unix.SO_MAX_PACING_RATE, tx * 105 / 100}, // above cake's rate: the queue stays in cake
 			{unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, tx * 2 * 300 / 1000},
@@ -207,14 +213,12 @@ func installTCP(k *kernel, ifindex int, conn *net.TCPConn, keys *sessionKeys, tx
 			{unix.IPPROTO_TCP, unix.TCP_KEEPCNT, 3},
 		} {
 			if err := unix.SetsockoptInt(fd, o.level, o.opt, o.val); err != nil {
-				return fmt.Errorf("setsockopt %d/%d: %w", o.level, o.opt, err)
+				return 0, fmt.Errorf("setsockopt %d/%d: %w", o.level, o.opt, err)
 			}
 		}
 		if err := unix.SetsockoptString(fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, "kerntun"); err != nil {
-			return fmt.Errorf("TCP_CONGESTION: %w", err)
+			return 0, fmt.Errorf("TCP_CONGESTION: %w", err)
 		}
-		id, err = k.sessionNew(ifindex, fd, keys, netip.AddrPort{})
-		return err
+		return k.sessionNew(ifindex, fd, keys, netip.AddrPort{})
 	})
-	return id, err
 }

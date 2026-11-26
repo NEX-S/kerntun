@@ -54,13 +54,12 @@ struct kt_session {
 	unsigned long ka_after;		/* heartbeat once tx has been idle this long */
 	unsigned long last_rx, last_tx;	/* jiffies: last authenticated rx, last tx */
 
-	/* TCP; tx_queue, tx_tail and tx_head_off are protected by sk->sk_lock.slock */
+	/* TCP; socket locking serializes access to tx_queue and tx_tail */
 	struct strparser strp;
 	struct sk_buff_head tx_queue;	/* sealed records, in record-number order */
 	struct sk_buff *tx_tail;	/* unsealed record being coalesced */
 	struct timer_list tx_timer;	/* seals tx_tail after KT_COALESCE */
 	unsigned long tx_seal_at;	/* jiffies of the last sealed record */
-	unsigned int tx_head_off;	/* bytes of the first record already written */
 	struct work_struct tx_work;
 	void (*data_ready)(struct sock *sk);
 	void (*write_space)(struct sock *sk);
@@ -70,7 +69,7 @@ struct kt_session {
 struct kt_dev {
 	struct net_device *dev;
 	struct gro_cells gro_cells;
-	struct list_head sessions;	/* RCU; changed under rtnl */
+	struct list_head sessions;	/* protected by rtnl */
 	struct kt_session __rcu *tx;
 	bool follow;			/* tx follows the session that last received data, until DEV_SET picks one */
 	u32 last_id;
