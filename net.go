@@ -114,12 +114,16 @@ func (c *client) applyMode() error {
 			}
 		}
 		dns = c.cfg.Address
-	} else if c.stopDNS != nil {
+	}
+	if err := sh("resolvectl dns kt0 " + dns.String()); err != nil {
+		return err
+	}
+	if !smart && c.stopDNS != nil {
 		c.stopDNS()
 		c.stopDNS = nil
 	}
-	return sh("resolvectl dns kt0 "+dns.String(), "resolvectl domain kt0 ~.",
-		"resolvectl llmnr kt0 no", "resolvectl mdns kt0 no", "resolvectl flush-caches")
+	return sh("resolvectl domain kt0 ~.", "resolvectl llmnr kt0 no",
+		"resolvectl mdns kt0 no", "resolvectl flush-caches")
 }
 
 func setupBypass(cfg *ClientConfig, exists bool) error {
@@ -131,7 +135,7 @@ func setupBypass(cfg *ClientConfig, exists bool) error {
 	nft := fmt.Sprintf(`add table inet kerntun
 delete table inet kerntun
 table inet kerntun {
-  set direct4 { type ipv4_addr; flags interval; elements = { %s } }
+  set direct4 { type ipv4_addr; flags interval; auto-merge; elements = { %s } }
   chain input { type filter hook input priority 0;
     iifname "kv1" drop
   }
@@ -160,9 +164,9 @@ table inet kerntun {
 		return err
 	}
 	var routes strings.Builder
-	routes.WriteString("route flush proto 98\n")
+	routes.WriteString("route flush dev kv0 proto 98\n")
 	for _, p := range direct {
-		fmt.Fprintf(&routes, "route replace %s via 10.98.0.1 dev kv0 proto 98\n", p)
+		fmt.Fprintf(&routes, "route replace %s via 10.98.0.1 dev kv0 proto 98 metric 4294967295\n", p)
 	}
 	return run(routes.String(), "ip -batch -")
 }

@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
-	"io"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -47,11 +47,12 @@ type client struct {
 	psk     psk
 	stopDNS func()
 
-	cur, prev session        // prev.id == 0: none
-	until     time.Time      // prev is closed then
-	hist      []sessionStats // cur's last window+1 samples
-	udpAt     time.Time      // next UDP trial while on TCP
-	backoff   time.Duration
+	cur, prev  session        // prev.id == 0: none
+	until      time.Time      // prev is closed then
+	hist       []sessionStats // cur's last window+1 samples
+	txAtLastRx uint64         // TX count when we last saw authenticated UDP traffic
+	udpAt      time.Time      // next UDP trial while on TCP
+	backoff    time.Duration
 }
 
 func runClient(path string) error {
@@ -121,7 +122,6 @@ func (c *client) tick() error {
 		switch x.id {
 		case c.cur.id:
 			s, dead = x, x.state >= stateLimit
-			c.hist = append(c.hist[max(0, len(c.hist)-window):], x)
 		case c.prev.id:
 		default:
 			c.drop(x.id) // a previous process's session
@@ -131,7 +131,7 @@ func (c *client) tick() error {
 	now := time.Now()
 	t := c.cur.transport
 	udp := t == transportUDP
-	bad := udp && c.degraded()
+	bad := udp && !dead && c.degraded(s)
 	trial := udp && c.prev.transport == transportTCP
 	var why string
 	switch {
@@ -172,17 +172,20 @@ func (c *client) tick() error {
 	return c.promote(next)
 }
 
-// degraded reports whether, over the last window seconds, UDP lost more than
-// 20% of at least 200 expected packets, or we sent at least 10 packets and got
-// nothing back. The 10 keeps one lost heartbeat reply from flipping the transport.
-func (c *client) degraded() bool {
+func (c *client) degraded(b sessionStats) bool {
+	if len(c.hist) == 0 || b.rxPackets != c.hist[len(c.hist)-1].rxPackets {
+		c.txAtLastRx = b.txPackets
+	}
+	c.hist = append(c.hist[max(0, len(c.hist)-window):], b)
 	if len(c.hist) <= window {
 		return false
 	}
-	a, b := c.hist[0], c.hist[window]
+	a := c.hist[0]
 	rx, tx := int64(b.rxPackets-a.rxPackets), b.txPackets-a.txPackets
 	lost := int64(b.rxLost - a.rxLost)
-	return rx+lost >= 200 && lost*5 > rx+lost || tx >= 10 && rx == 0
+	// Sparse traffic may never send ten packets in one window. Give two
+	// unanswered sends a full window to get a reply; one lost heartbeat is fine.
+	return rx+lost >= 200 && lost*5 > rx+lost || rx == 0 && (tx >= 10 || a.txPackets >= c.txAtLastRx+2)
 }
 
 // promote makes s the session the device sends on and keeps the one it
@@ -260,18 +263,21 @@ func (c *client) connectUDP(ctx context.Context, s *session) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err != nil {
-			udp.Close()
-		}
-	}()
-
 	remote := netip.AddrPortFrom(c.cfg.Server, port)
 	qc, err := (&quic.Transport{Conn: udp}).Dial(ctx, net.UDPAddrFromAddrPort(remote),
 		clientTLSConfig(c.cfg, "h3"), nil)
 	if err != nil {
+		udp.Close()
 		return err
 	}
+	// Keep the reader until QUIC finishes acknowledging the handshake. The
+	// kernel holds its own socket reference after a successful handoff.
+	context.AfterFunc(qc.Context(), func() { udp.Close() })
+	defer func() {
+		if err != nil {
+			qc.CloseWithError(0, "")
+		}
+	}()
 	req, keys, err := c.authRequest(ctx, qc.ConnectionState().TLS)
 	if err != nil {
 		return err
@@ -281,19 +287,11 @@ func (c *client) connectUDP(ctx context.Context, s *session) (err error) {
 		return err
 	}
 	defer resp.Body.Close()
-	if _, err = io.Copy(io.Discard, resp.Body); err != nil {
-		return err
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("server did not accept tunnel session: %s", resp.Status)
 	}
 	s.id, err = c.k.installUDP(c.ifindex, udp, keys, remote)
-	if err != nil {
-		return err
-	}
-	// The kernel's reference keeps the socket up, but quic-go must stay on it to
-	// acknowledge the server's last packets; closed now, it would leave the server
-	// retransmitting them until its idle timeout. The socket is released when the QUIC
-	// connection has idled out, without a CONNECTION_CLOSE.
-	context.AfterFunc(qc.Context(), func() { udp.Close() })
-	return nil
+	return err
 }
 
 func (c *client) connectTCP(ctx context.Context, s *session) (err error) {
@@ -323,9 +321,8 @@ func (c *client) connectTCP(ctx context.Context, s *session) (err error) {
 	if err != nil {
 		return err
 	}
-	// Reads exactly Content-Length bytes; nothing from the data plane is on the wire yet.
-	if _, err = io.Copy(io.Discard, resp.Body); err != nil {
-		return err
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("server did not accept tunnel session: %s", resp.Status)
 	}
 	s.id, err = c.k.installTCP(c.ifindex, tcp, keys, c.cfg.Up, c.cfg.Down)
 	return err

@@ -3,10 +3,10 @@ package main
 import (
 	"crypto/subtle"
 	"crypto/tls"
+	"errors"
 	"log"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
 	"strconv"
@@ -121,32 +121,41 @@ func (s *server) authenticate(r *http.Request) (*peer, *sessionKeys) {
 	return nil, nil
 }
 
-// handle answers everyone with the site; an authenticated request also gets a
-// kernel session. TCP responses advertise h3 like a real site.
 func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 	remote, isH3 := r.Context().Value(http3.RemoteAddrContextKey).(*net.UDPAddr)
 	if !isH3 {
 		w.Header().Set("Alt-Svc", `h3=":443"`)
 	}
-	if p, keys := s.authenticate(r); p != nil {
-		down, err := s.shape(r, p)
+	p, keys := s.authenticate(r)
+	if p == nil {
+		s.site.ServeHTTP(w, r)
+		return
+	}
+	down, err := s.shape(r, p)
+	if err != nil {
+		log.Printf("%s: %v", p.name, err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if isH3 {
+		id, err := s.k.installUDP(p.ifindex, s.udp, keys, remote.AddrPort())
 		if err != nil {
-			log.Printf("%s: %v", p.name, err)
-		} else if isH3 {
-			id, err := s.k.installUDP(p.ifindex, s.udp, keys, remote.AddrPort())
-			if err != nil {
-				log.Printf("%s: udp session: %v", p.name, err)
-			} else {
-				log.Printf("%s: udp session %d from %v", p.name, id, remote)
-			}
-		} else if h, ok := w.(http.Hijacker); ok {
-			if err := s.handoffTCP(h, r, p, keys, down); err != nil {
-				log.Printf("%s: tcp session: %v", p.name, err)
-			}
+			log.Printf("%s: udp session: %v", p.name, err)
+			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		log.Printf("%s: udp session %d from %v", p.name, id, remote)
+		w.WriteHeader(http.StatusNoContent)
+		return
 	}
-	s.site.ServeHTTP(w, r)
+	h, ok := w.(http.Hijacker)
+	if !ok {
+		w.WriteHeader(http.StatusHTTPVersionNotSupported)
+		return
+	}
+	if err := s.handoffTCP(h, p, keys, down); err != nil {
+		log.Printf("%s: tcp session: %v", p.name, err)
+	}
 }
 
 // shape sets the rate the server sends to p at: what the client's line takes,
@@ -164,37 +173,23 @@ func (s *server) shape(r *http.Request, p *peer) (int, error) {
 	return down, cake(p.dev, down)
 }
 
-// handoffTCP answers with the site page on the hijacked connection, then gives
-// the socket to the kernel. The tls.Conn is never closed on success: that
-// would send close_notify on a connection the kernel now owns.
-func (s *server) handoffTCP(h http.Hijacker, r *http.Request, p *peer, keys *sessionKeys, down int) (err error) {
-	conn, rw, err := h.Hijack()
+func (s *server) handoffTCP(h http.Hijacker, p *peer, keys *sessionKeys, down int) error {
+	conn, _, err := h.Hijack()
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err != nil {
-			conn.Close()
-		}
-	}()
-	rec := httptest.NewRecorder()
-	s.site.ServeHTTP(rec, r)
-	res := rec.Result()
-	res.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
-	res.Header.Set("Alt-Svc", `h3=":443"`)
-	if err = res.Write(rw); err != nil {
-		return err
-	}
-	if err = rw.Flush(); err != nil {
-		return err
-	}
 	raw := conn.(*tls.Conn).NetConn().(*net.TCPConn)
-	defer raw.Close()
+	defer raw.Close() // tls.Conn.Close would write close_notify after the handoff.
 	id, err := s.k.installTCP(p.ifindex, raw, keys, down, s.bandwidth)
-	if err == nil {
-		log.Printf("%s: tcp session %d from %v", p.name, id, raw.RemoteAddr())
+	if err != nil {
+		return err
 	}
-	return err
+	// The client waits for this response before sending its first data record.
+	if _, err := conn.Write([]byte("HTTP/1.1 204 No Content\r\n\r\n")); err != nil {
+		return errors.Join(err, s.k.sessionDel(p.ifindex, id))
+	}
+	log.Printf("%s: tcp session %d from %v", p.name, id, raw.RemoteAddr())
+	return nil
 }
 
 func (s *server) sweep() {

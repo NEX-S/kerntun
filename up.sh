@@ -26,37 +26,44 @@ if [ "${1:-}" != --service ]; then
 	esac
 fi
 shift
+set -eo pipefail
 rule=/run/udev/rules.d/90-kerntun.rules
 say() { echo "$(date +%T) $*"; }
 wait_for() { local n=$1; shift; for ((i = 0; i < n; i++)); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 in_physical() { ip netns exec physical "$@"; }
 
 down() {
+	local d p phys links
 	say "restoring the original network"
 	if [ ! -e /run/netns/physical ]; then
 		nft destroy table inet kerntun_start
 		return
 	fi
-	rm -f "$rule" && udevadm control --reload
-	systemctl stop kerntun-client 2>/dev/null
-	ip link del kt0 2>/dev/null
-	ip link del kv0 2>/dev/null
-	modprobe -r kerntun 2>/dev/null
+	rm -f "$rule"
+	udevadm control --reload
+	systemctl stop kerntun-client
+	for d in kt0 kv0; do
+		[ ! -e "/sys/class/net/$d" ] || ip link del "$d"
+	done
 	systemctl stop NetworkManager wpa_supplicant
 	# Wi-Fi goes back with its phy; what is left besides lo is wired.
-	for p in $(in_physical iw phy 2>/dev/null | awk '/^Wiphy/ { print $2 }'); do in_physical iw phy "$p" set netns 1; done
-	for d in $(ip -n physical -o link show 2>/dev/null | awk -F': ' '$2 != "lo" { print $2 }'); do ip -n physical link set "$d" netns 1; done
+	phys=$(in_physical iw phy | awk '/^Wiphy/ { print $2 }')
+	for p in $phys; do in_physical iw phy "$p" set netns 1; done
+	links=$(ip -n physical -o link show | awk -F': ' '$2 != "lo" { sub(/@.*/, "", $2); print $2 }')
+	for d in $links; do ip -n physical link set "$d" netns 1; done
 	rm -f /run/systemd/system/{NetworkManager,wpa_supplicant}.service.d/kerntun.conf /run/NetworkManager/conf.d/kerntun.conf
 	systemctl daemon-reload
-	ip netns del physical 2>/dev/null
-	systemctl start NetworkManager || return
-	nft destroy table inet kerntun_start || return
+	systemctl start NetworkManager
+	ip netns del physical
+	nft destroy table inet kerntun_start
+	if [ -d /sys/module/kerntun ]; then
+		modprobe -r kerntun || say "network restored; kerntun module remains loaded"
+	fi
 	say "restored"
 }
 
 fail() {
 	trap - ERR
-	set +e
 	say "FAILED: $*"
 	if [ "$(cat /var/lib/kerntun/mode)" = smart ]; then
 		down
@@ -70,7 +77,6 @@ if [ "${1:-}" = down ]; then
 	down
 	exit
 fi
-set -e
 trap 'fail "line $LINENO: $BASH_COMMAND"' ERR
 modprobe kerntun || fail "modprobe kerntun"
 [ -e /run/netns/physical ] || ip netns add physical || fail "ip netns add physical"

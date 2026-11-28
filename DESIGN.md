@@ -165,7 +165,7 @@ kdf_key  = HKDF-Expand(PSK, "kerntun kdf", 32)
 ekm      = TLS ExportKeyingMaterial("EXPORTER-kerntun", nil, 32)
 ```
 
-**认证**：客户端发 `GET /`，带 `Cookie: sid=<base64url(HMAC-SHA256(auth_key, ekm)[:16])>; down=<本线下行 Mbit/s>`。服务端对每个已注册客户端逐一做常数时间比较，认出是谁；不论成败都返回同一个静态首页。
+**认证**：客户端发 `GET /`，带 `Cookie: sid=<base64url(HMAC-SHA256(auth_key, ekm)[:16])>; down=<本线下行 Mbit/s>`。未认证的请求由静态站点处理。只有认证通过且内核会话已安装，服务端才返回 `204 No Content`。客户端不接受普通网页作为连接成功的证明。
 
 **会话密钥：**
 ```
@@ -176,9 +176,9 @@ c2s 是客户端的发送方向；c2s 的 cid 是服务端的本端 cid。
 
 ### 4.2 UDP：quic-go + http3
 
-**服务端**：自己 `ListenUDP("<WAN 地址>:443")`，在上面跑 `http3.Server`（ALPN `h3`）。认证成功时派生密钥、`SESSION_NEW`（该客户端的 kt 设备、443 socket 的 fd、对端地址），照常返回首页。绑定具体地址而不是 `0.0.0.0`：内核发的包和 quic-go 的包源地址必须相同，否则客户端家里的 NAT 会丢弃回包（1:1 NAT 的云主机上绑的是内网地址）。
+**服务端**：在 WAN 的具体 IPv4 地址上 `ListenUDP`，供 `http3.Server`（ALPN `h3`）和 `SESSION_NEW` 共用。内核与 quic-go 发包使用相同的源地址，1:1 NAT 的云主机绑定内网地址。
 
-**客户端**（socket 建在 physical 里，§6.2）：`ListenUDP` + `quic.Transport` 拨号，TLS 钉扎同上，不设 keep-alive；用 `http3` 发认证请求并读完响应，然后派生密钥、`SESSION_NEW`、`DEV_SET`。
+**客户端**（socket 建在 physical 里，§6.2）：用 `quic.Transport` 拨号，发 HTTP/3 认证请求；收到 `204` 后安装并选中会话。如果认证或交接失败，先关闭 QUIC 连接，让对端停止重发。
 
 QUIC 只负责握手和认证。交接后 quic-go 没有自己的数据要发，但它的 socket 要留到这条连接空闲过期（约 30 秒）：服务端最后几个包还需要它确认，否则服务端会一直重传到自己的空闲超时。内核的包走另一组 cid，到不了 quic-go，所以两端都是静默过期，不发 CONNECTION_CLOSE；之后五元组上只有内核会话自己的包，看上去像一次连接迁移。Go 的 fd 随连接一起释放。服务端的会话清理由内核的 90 秒无包判定和每秒 sweep 负责。
 
@@ -186,15 +186,15 @@ QUIC 只负责握手和认证。交接后 quic-go 没有自己的数据要发，
 
 **交接前的 socket 选项**（两端相同，R 是该方向的配置速率）：`TCP_CONGESTION=kerntun`；`SO_MAX_PACING_RATE` = 1.05R；`SO_SNDBUFFORCE`、`SO_RCVBUFFORCE` = 2×R×300 ms；`TCP_NOTSENT_LOWAT` = 128K；`TCP_USER_TIMEOUT` = 15 s；`SO_KEEPALIVE`，`TCP_KEEPIDLE` 每会话随机 20–40、`TCP_KEEPINTVL` 5、`TCP_KEEPCNT` 3。客户端发送用 `up`、接收用 `down`；服务端发送用该客户端的 `down`（不超过 `bandwidth`）、接收用 `bandwidth`。
 
-**服务端**：`http.Server` 加 TLS（ALPN `h2,http/1.1`，给浏览器用），处理函数与 H3 共用。TCP 响应带 `Alt-Svc: h3=":443"`，像真站一样把来访者引向 H3。HTTP/1.1 请求认证成功时：先 `Hijack`（它会中止 net/http 对无请求体请求启动的后台 1 字节读），再把首页响应（头部与普通请求得到的一致，带 `Content-Length`）写进劫持的连接并 Flush，然后取底层 TCP，设置 socket 选项，`SESSION_NEW`，关闭 Go 侧的 fd。
+**服务端**：HTTP/1.1 认证成功后先 `Hijack`，停止 net/http 的后台读取。设置底层 TCP socket 并安装内核会话后，通过原 TLS 连接写完 `204`，再关闭 Go 持有的底层 fd。如果确认写失败，撤销刚安装的会话。
 
-**客户端**：拨号，`tls.Client`（ALPN 只报 `http/1.1`），握手，发认证请求，按 `Content-Length` 读完响应后立即停止读取，然后设置 socket 选项、`SESSION_NEW`、关闭 Go 侧的 fd、`DEV_SET`。
+**客户端**：拨号，`tls.Client`（ALPN 只报 `http/1.1`），握手并发认证请求。读到 `204` 即停止读取，随后安装、选中会话。
 
 ### 4.4 交接不变式
 
 1. Go 的 TLS 层不得读入数据面记录。服务端靠"先 Hijack 再写响应"，加上客户端收到响应前不发送；客户端靠第 4 条：它读响应时线上还没有数据面字节，所以不需要限制 Go 的预读。
-2. 交接后 Go 不再写 TCP socket；UDP 上 Go 只发 quic-go 自己的包，它们用另一组 cid。
-3. 安装顺序：UDP 服务端先装会话再回响应，客户端读完响应再装；TCP 服务端写完响应再装，内核接管写入前 Go 不能还有待写的数据。
+2. `204` 是 Go 在 TCP 上的最后一次写入；UDP 上 quic-go 的包使用另一组 cid。
+3. 两种承载的安装顺序一致：服务端先安装会话，客户端收到确认后才安装并开始发送。
 4. 服务端设备是 follow：只在某条承载上收到客户端的数据后，才在这条承载上发，所以不存在"对端还没装好就收到数据"的窗口。
 
 ## 5. 会话生命周期与承载切换（客户端）
@@ -204,7 +204,7 @@ QUIC 只负责握手和认证。交接后 quic-go 没有自己的数据要发，
 | 条件 | 动作 |
 |---|---|
 | `STATE=ROTATE`；或 `RX_PACKETS + RX_LOST ≥ 2^26`（服务端的发送包号接近上限，服务端不处理 ROTATE）。没有定时轮换：可见的 QUIC 连接反正 30 秒就过期，轮换不再承担伪装连接寿命的作用 | 在同一承载上建新连接并切过去 |
-| 当前是 UDP，且最近 5 秒内 `rx_lost / (rx_packets + rx_lost) > 20%`（期望包数 ≥ 200），或者 5 秒内发送 ≥10 包而 `rx_packets` 完全没涨（阈值 10 避免一个心跳回包丢失就误判） | 切到 TCP，1 分钟后回试 UDP |
+| 当前是 UDP，最近 5 秒丢包率 >20%（期望包数 ≥200）；或 5 秒内发送 ≥10 包但无回包；或自上次回包以来至少发了 2 包，两包都已等满 5 秒仍无回包。最后一条用于稀疏的 DNS 等流量，单个心跳丢失不触发切换 | 切到 TCP，1 分钟后回试 UDP |
 | 回试时间到 | 切到新的 UDP 会话，按同样的规则观察 10 秒：达标就留下；不达标就切回 TCP，回试间隔翻倍（最多 30 分钟） |
 | 当前会话 `DEAD` 或 `LIMIT` | 立即在当前承载上重连，失败就换另一种；两种都连不上时每 5 秒交替重试，这期间 kt0 一直回 ICMP 不可达 |
 
@@ -258,7 +258,7 @@ nft 表 `inet kerntun`（`net.go`）：
 
 **直连前缀** = 三个 RFC 1918 地址段、服务器 /32 和 china-operator-ip 的 CN 前缀。路由和 nft 集合用同一份前缀生成。先装过滤规则，再接通 veth。
 
-- **init 里**：直连前缀经 kv0 的路由（`proto 98`）装在 main 表，靠最长前缀匹配：隧道的 peer 路由（10.99.0.1）、podman/docker/libvirt 网桥等更具体的路由自动优先，其余落到 `default dev kt0`。放进单独的表再用 `ip rule` 先查的话，10/8 会抢走隧道 DNS 和本机网桥的流量。
+- **init 里**：直连前缀装在 main 表，走 kv0；更具体的路由优先，同前缀时旁路的 metric 最低优先。这样不会替换本机网桥的连接路由。重载只清理 kv0 上的 `proto 98` 路由，其余目的走 `default dev kt0`。
 - **physical 里**（`ip netns exec physical nft`，开转发）：从 kv1 进来的只转发源为 10.98.0.2、目的在直连集合里的包，其余丢弃；回程放行；出去做 masquerade；kv1 不能访问 physical 本身。这是唯一执法点：init 里用 raw socket 或 `SO_BINDTODEVICE` 发到 kv0 的非直连包一律在这里丢弃。
 - 私网段是写死的 RFC 1918 三段，不取自 DHCP，所以恶意网络无法把公网网段宣称为"本地"（TunnelCrack LocalNet）。代价是在任何网络上，发往私网段的流量都会到达当前所在的局域网。
 - 多播发现（mDNS、SSDP）不可用，局域网主机名不解析，用 IP 或 `/etc/hosts`。
@@ -272,9 +272,9 @@ nft 表 `inet kerntun`（`net.go`）：
 
 **智能模式**：守护进程把 kt0 的 DNS 设为 `dns.go` 的转发器。
 - 在 kt0 自己的地址（如 10.99.0.2:53）上监听 UDP 和 TCP。不用 127.x，因为 resolved 不缓存来自 127/8 的回答。
-- 只解析问题段的名字，按标签从长到短查名单（felixonmars 的 `accelerated-domains.china.conf`）：命中就转发到 `cn_dns`（默认 223.5.5.5，在 CN 前缀里，直连）；否则转发到 `dns`，经隧道到 VPS 的 unbound。境外域名从不以明文离开本机，也从不经过国内解析器。
+- 按域名标签从长到短匹配 `accelerated-domains.china.conf`。命中时在 physical 中连接 `cn_dns`（默认 223.5.5.5）；其余查询绑定 kt0 后连接 `dns`（默认 10.99.0.1）。出口取决于域名，而不是解析器的 IP 是否属于 CN 前缀。
 - 原样转发字节，保留 ID、EDNS 和 TC 位；TCP 查询用 TCP 转发；上游出错回 SERVFAIL；不缓存，不交叉回退。
-- 进入智能模式先启动转发器，再通知 resolved；切回全局时先撤销直连，再取消在途查询、关闭监听器并更新 resolved。
+- 进入智能模式先启动转发器，再通知 resolved；切回全局时先撤销 veth 旁路，通知 resolved 改用隧道 DNS，再取消在途查询、关闭本地监听器并清缓存。
 
 **模式**存在 `/var/lib/kerntun/mode`（`smart` 或 `global`）。模式单元写入后触发 reload，隧道关着时也会拉起启动单元。重新应用模式不等待握手；系统 DNS 在出口切换之后更新并清缓存，现有隧道会话不变。
 
@@ -286,8 +286,8 @@ nft 表 `inet kerntun`（`net.go`）：
 - **全局 / 智能**：`StartUnit("kerntun-mode@<模式>.service", "replace")`。开着时只换模式；关着时就按这个模式开启。
 - **关闭**：启动 `kerntun-down.service`，无论先前启动是否成功都显式释放保护。
 - 调用都立即返回，job 由 systemd 执行，不因调用方退出而取消。
-- **状态**：订阅 `kerntun-up.service` 和 `kerntun-client.service` 单元对象的 `ActiveState`（`PropertiesChanged`，没有轮询）。`kerntun-up` 决定开、关、启动中、停止中和失败；只有它 active 时客户端没在运行才算失败。模式读 `/var/lib/kerntun/mode`，用文件监视跟踪。CLI、开机启动和扩展看到的是同一份 systemd 状态。
-- **授权**：polkit 只允许本地活动会话管理 up、down 和两个模式单元。不暴露 PSK、pin 或任意命令执行。
+- **状态**：扩展用独立 D-Bus 连接订阅 up、client、down 三个单元的 `ActiveState`，不轮询。down 正在恢复时显示「正在停止」，失败时显示「运行失败」而不是「已关闭」。模式由 `/var/lib/kerntun/mode` 的文件监视更新。
+- **授权**：polkit 只允许本地活动会话启动 up、down 和两个模式单元。
 
 `extension/` 是 GNOME Shell 50 的 Quick Settings 扩展 `kerntun@nex-s.github.io`：顶栏的盾形图标、一个开关、全局/智能/关闭三个菜单项和状态副标题。图标是扩展内 `icons/` 下的 `-symbolic` SVG，和 Adwaita 的盾一样用 16 px 画布、2 px 墙和 1 px 间隙，内部填充表示走隧道的流量：全局实心、智能半实心、关闭空心，失败是带"!"的空心盾；启动和停止中把要去的状态调暗。Shell 会给 symbolic SVG 的所有 `path` 强制填充前景色，所以墙必须是 `fill-rule="evenodd"` 的环形路径，用 `stroke` 画的线框会被填成实心。
 

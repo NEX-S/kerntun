@@ -7,17 +7,20 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
+Gio._promisify(Gio.DBusConnection, 'new_for_address');
+
 const CHOICES = {global: '全局', smart: '智能', off: '关闭'};
 const MODE_FILE = '/var/lib/kerntun/mode';
 const UP = 'kerntun-up.service';
-// kerntun-up.service and kerntun-client.service
-const UNITS = ['kerntun_2dup_2eservice', 'kerntun_2dclient_2eservice'];
+const UNITS = ['kerntun_2dup_2eservice', 'kerntun_2dclient_2eservice', 'kerntun_2ddown_2eservice'];
 
-// The tunnel's state from the ActiveState of the two units. The client only counts while
-// kerntun-up is active: a failure it left behind is cleared by its next start.
-function tunnelState(up, client) {
+function tunnelState(up, client, down, downJob) {
+    if (down === 'activating' || downJob)
+        return 'stopping';
     if (up === 'active')
         return {active: 'on', reloading: 'on', activating: 'starting', deactivating: 'starting'}[client] ?? 'error';
+    if (down === 'failed' && up === 'inactive')
+        return 'error';
     return {inactive: 'off', activating: 'starting', deactivating: 'stopping'}[up] ?? 'error';
 }
 
@@ -49,8 +52,17 @@ class KerntunToggle extends QuickMenuToggle {
 
     async _watchUnits() {
         try {
+            // Subscribe belongs to a D-Bus connection, not to an extension. Closing our
+            // own connection releases it without disturbing other GNOME Shell clients.
+            this._bus = await Gio.DBusConnection.new_for_address(
+                Gio.dbus_address_get_for_bus_sync(Gio.BusType.SYSTEM, null),
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                null, this._cancellable);
+            await this._bus.call('org.freedesktop.systemd1', '/org/freedesktop/systemd1',
+                'org.freedesktop.systemd1.Manager', 'Subscribe', null, null,
+                Gio.DBusCallFlags.NONE, -1, this._cancellable);
             this._units = await Promise.all(UNITS.map(unit => Gio.DBusProxy.new(
-                Gio.DBus.system, Gio.DBusProxyFlags.NONE, null, 'org.freedesktop.systemd1',
+                this._bus, Gio.DBusProxyFlags.NONE, null, 'org.freedesktop.systemd1',
                 `/org/freedesktop/systemd1/unit/${unit}`, 'org.freedesktop.systemd1.Unit', this._cancellable)));
         } catch (e) {
             if (!this._cancellable.is_cancelled())
@@ -65,7 +77,8 @@ class KerntunToggle extends QuickMenuToggle {
     _sync() {
         if (this._units.length === 0 || this._cancellable.is_cancelled())
             return;
-        const state = tunnelState(...this._units.map(u => u.get_cached_property('ActiveState')?.unpack()));
+        const state = tunnelState(...this._units.map(u => u.get_cached_property('ActiveState')?.unpack()),
+            this._units[2].get_cached_property('Job')?.deepUnpack()[0]);
         const mode = new TextDecoder().decode(this._modeFile.load_contents(null)[1]).trim();
         // What the tunnel is or is heading for; nothing after a failure.
         const target = {on: mode, starting: mode, off: 'off', stopping: 'off'}[state];
@@ -105,6 +118,7 @@ class KerntunToggle extends QuickMenuToggle {
 
     destroy() {
         this._cancellable.cancel();
+        this._bus?.close(null, null);
         this._modeMonitor.cancel();
         super.destroy();
     }

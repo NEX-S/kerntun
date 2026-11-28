@@ -17,6 +17,9 @@ func parsePSK(b64 string) (psk, error) {
 	if err != nil {
 		return psk{}, err
 	}
+	if len(raw) != 32 {
+		return psk{}, errors.New("PSK must decode to 32 bytes")
+	}
 	return psk{expand(raw, "kerntun auth", 32), expand(raw, "kerntun kdf", 32)}, nil
 }
 

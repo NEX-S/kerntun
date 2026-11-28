@@ -37,8 +37,8 @@ start_client() {
 		address = "10.99.0.2"
 		down = 200
 		up = 50
-		cn_dns = "223.5.5.5"
-		dns = "10.99.0.1"
+		cn_dns = "${2:-223.5.5.5}"
+		dns = "${2:-10.99.0.1}"
 	EOF
 	clog=$T/client-$1.log
 	./kerntun client "$T/client.toml" >"$clog" 2>&1 &
@@ -82,7 +82,7 @@ ns isp sysctl -qw net.ipv4.ip_forward=1
 for a in 8.8.8.8 114.114.114.114 223.5.5.5; do ip -n isp addr add $a/32 dev lo; done
 
 cat >"$T/dns.py" <<-'PY'
-	# Answers every A query with one fixed address: dns.py BIND ANSWER
+	# Answer with an address, or with the sender's IPv4 address when ANSWER is "source".
 	import socket, sys
 	s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 	s.bind((sys.argv[1], 53))
@@ -92,7 +92,8 @@ cat >"$T/dns.py" <<-'PY'
 	        i = 12
 	        while q[i]:
 	            i += q[i] + 1
-	        q = q[:2] + b"\x81\x80\0\1\0\1\0\0\0\0" + q[12:i + 5] + b"\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4" + socket.inet_aton(sys.argv[2])
+	        answer = peer[0] if sys.argv[2] == "source" else sys.argv[2]
+	        q = q[:2] + b"\x81\x80\0\1\0\1\0\0\0\0" + q[12:i + 5] + b"\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4" + socket.inet_aton(answer)
 	    except IndexError:
 	        pass  # not a query (nmap's probe): echo it back
 	    s.sendto(q, peer)
@@ -102,7 +103,7 @@ ns isp ncat -lk 0.0.0.0 7 -c 'echo $NCAT_REMOTE_ADDR' &
 ns lan ncat -lk 0.0.0.0 7 -c 'echo $NCAT_REMOTE_ADDR' &
 ns lan ncat -lu 192.168.50.10 17001 >/dev/null &
 ns isp python3 -I "$T/dns.py" 8.8.8.8 3.3.3.3 &
-ns isp python3 -I "$T/dns.py" 223.5.5.5 1.1.1.1 &
+ns isp python3 -I "$T/dns.py" 223.5.5.5 source &
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=kerntun \
 	-addext subjectAltName=IP:203.0.113.1 -keyout "$T/key.pem" -out "$T/cert.pem" 2>/dev/null
@@ -132,6 +133,14 @@ ns physical ping -6 -c1 -W2 2001:db8:50::10 >/dev/null
 set +e
 
 # ---- global mode ---------------------------------------------------------------------------------
+real_psk=$psk
+psk=$(head -c32 /dev/urandom | base64)
+start_client global
+check "0. a wrong PSK cannot promote the UDP or TCP session" \
+  'wait_for 10 "grep -q \"connect tcp: server did not accept tunnel session\" \"\$clog\"" && grep -q "connect udp: server did not accept tunnel session" "$clog" && ! grep -q "connected over" "$clog"'
+kill "$client"
+wait "$client" 2>/dev/null
+psk=$real_psk
 start_client global
 check "1. client is up over UDP" 'wait_for 20 "grep -q \"connected over udp\" \"\$clog\""'
 check "1. resolvectl pointed kt0 at the tunnel resolver" 'grep -qx "dns kt0 10.99.0.1" "$T/resolvectl.log"'
@@ -202,7 +211,8 @@ ip -n c2 link del kt0
 } >/dev/null 2>&1
 
 # ---- UDP blocked: switch to TCP, then back ------------------------------------------------------
-ping -i 0.2 -q 8.8.8.8 >/dev/null &
+# Fewer than ten packets per health window, as with occasional DNS queries.
+ping -i 1 -q 8.8.8.8 >/dev/null &
 pinger=$!
 ns isp nft add table inet block
 ns isp nft add chain inet block f '{ type filter hook forward priority 0; }'
@@ -248,8 +258,9 @@ wait $capture
 wait $lan_capture
 n=$(tcpdump -nr "$T/wifi.pcap" 2>/dev/null | wc -l)
 # What is left on the Wi-Fi veth once ARP and the tunnel's outer 5-tuple are removed:
-leaked=$(tcpdump -nr "$T/wifi.pcap" 'not arp and not (host 192.0.2.2 and host 203.0.113.1 and (tcp or udp) and port 443)' 2>/dev/null | wc -l)
-check "4. zero leak on the Wi-Fi veth ($n packets, all outer 5-tuple or ARP)" '[ $n -gt 100 ] && [ $leaked = 0 ]'
+unexpected=$(tcpdump -nnr "$T/wifi.pcap" -c5 'not arp and not (host 192.0.2.2 and host 203.0.113.1 and (tcp or udp) and port 443)') || exit 1
+check "4. zero leak on the Wi-Fi veth ($n packets, all outer 5-tuple or ARP)" '[ $n -gt 100 ] && [ -z "$unexpected" ]'
+[ -z "$unexpected" ] || printf '%s\n' "$unexpected"
 check "4. ordinary UDP to the VPN endpoint was not sent directly" \
   'no_packets "$T/wifi.pcap" "udp dst port 443 and udp[4:2] = 16 and udp[8:4] = 0x4b542d50"'
 check "4. working LAN link observed the underlay IPv6 control ping" 'tcpdump -nr "$T/lan.pcap" "icmp6[0] = 128" | grep -q .'
@@ -265,7 +276,7 @@ check "7. http redirects with 301" 'ns physical curl -si http://203.0.113.1/ | h
 ns isp nft add table inet block
 ns isp nft add chain inet block f '{ type filter hook forward priority 0; }'
 ns isp nft add rule inet block f ip daddr 203.0.113.1 drop
-start_client global
+start_client global 223.5.5.5
 wait_for 10 'grep -q "connect udp" "$clog"'
 printf '114.114.114.114/32\n223.5.5.5/32\n' >/var/lib/kerntun/china.txt
 printf 'server=/cn.test/114.114.114.114\n' >/var/lib/kerntun/accelerated-domains.china.conf
@@ -276,8 +287,8 @@ ns isp nft delete table inet block
 check "9. smart client connects once the server is reachable" 'wait_for 20 "grep -q \"connected over\" \"\$clog\""'
 check "9. resolvectl pointed kt0 at the smart-mode resolver" 'grep -qx "dns kt0 10.99.0.2" "$T/resolvectl.log"'
 check "9. foreign target through the tunnel" 'from 8.8.8.8 203.0.113.1'
-check "9. listed domain answered by the CN resolver" 'answer a.cn.test 1.1.1.1'
-check "9. other domain answered through the tunnel" 'answer a.example.org 2.2.2.2'
+check "9. listed domain reaches the shared DNS address directly" 'answer a.cn.test 192.0.2.2'
+check "9. other domain reaches the same DNS address through the tunnel" 'answer a.example.org 203.0.113.1'
 check "9. LAN host in smart mode sees the physical address" 'from 192.168.50.10 192.168.50.2'
 exec 8>/dev/udp/192.168.50.10/17001
 ns lan timeout 3 tcpdump -ni eth0 -c1 'udp dst port 17001' >/dev/null 2>&1 &

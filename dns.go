@@ -11,9 +11,11 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -47,6 +49,15 @@ func startDNS(cfg *ClientConfig) (func(), error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	var tunnel net.Dialer
+	tunnel.Timeout = dnsTimeout
+	tunnel.Control = func(_, _ string, c syscall.RawConn) error {
+		var bindErr error
+		if err := c.Control(func(fd uintptr) { bindErr = unix.BindToDevice(int(fd), "kt0") }); err != nil {
+			return err
+		}
+		return bindErr
+	}
 
 	// answer returns the reply to q, SERVFAIL when the upstream fails.
 	answer := func(network string, q []byte) []byte {
@@ -60,15 +71,27 @@ func startDNS(cfg *ClientConfig) (func(), error) {
 			log.Print(err)
 			return nil
 		}
-		upstream := tun
+		listed := false
 		for name := strings.TrimSuffix(strings.ToLower(question.Name.String()), "."); name != ""; {
 			if domains[name] {
-				upstream = cn
+				listed = true
 				break
 			}
 			_, name, _ = strings.Cut(name, ".")
 		}
-		a, err := forward(ctx, network, upstream, q)
+		var c net.Conn
+		if listed {
+			c, err = inPhysical(func() (net.Conn, error) {
+				return (&net.Dialer{Timeout: dnsTimeout}).DialContext(ctx, network, cn)
+			})
+		} else {
+			c, err = tunnel.DialContext(ctx, network, tun)
+		}
+		var a []byte
+		if err == nil {
+			defer c.Close()
+			a, err = forward(ctx, c, network, q)
+		}
 		if err != nil {
 			log.Print(err)
 			a = q
@@ -143,12 +166,7 @@ func writeFramed(w io.Writer, m []byte) error {
 	return err
 }
 
-func forward(ctx context.Context, network, upstream string, q []byte) ([]byte, error) {
-	c, err := (&net.Dialer{Timeout: dnsTimeout}).DialContext(ctx, network, upstream)
-	if err != nil {
-		return nil, err
-	}
-	defer c.Close()
+func forward(ctx context.Context, c net.Conn, network string, q []byte) ([]byte, error) {
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 	c.SetDeadline(time.Now().Add(dnsTimeout))
