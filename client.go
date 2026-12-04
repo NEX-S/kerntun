@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	overlap    = 10 * time.Second // a replaced session lives this long; also the UDP trial length
+	overlap    = 10 * time.Second // minimum time to keep the replaced session
 	window     = 5                // seconds of stats the UDP health check looks at
 	minBackoff = time.Minute
 	maxBackoff = 30 * time.Minute
@@ -48,7 +48,7 @@ type client struct {
 	stopDNS func()
 
 	cur, prev  session        // prev.id == 0: none
-	until      time.Time      // prev is closed then
+	since      time.Time      // when cur was promoted
 	hist       []sessionStats // cur's last window+1 samples
 	txAtLastRx uint64         // TX count when we last saw authenticated UDP traffic
 	udpAt      time.Time      // next UDP trial while on TCP
@@ -60,7 +60,7 @@ func runClient(path string) error {
 	if _, err := toml.DecodeFile(path, cfg); err != nil {
 		return err
 	}
-	c := &client{cfg: cfg, backoff: minBackoff}
+	c := &client{cfg: cfg}
 	var err error
 	if c.psk, err = parsePSK(cfg.PSK); err != nil {
 		return err
@@ -137,7 +137,6 @@ func (c *client) tick() error {
 	switch {
 	case trial && (dead || bad):
 		log.Print("udp trial failed, back to tcp")
-		c.backoff = min(2*c.backoff, maxBackoff)
 		return c.promote(c.prev)
 	case dead:
 		log.Printf("%s session lost (state %d, %v), reconnecting", transportName[t], s.state, s.err)
@@ -146,10 +145,12 @@ func (c *client) tick() error {
 		t, why = transportTCP, "udp degraded, switching to tcp"
 	case s.state == stateRotate || s.rxPackets+s.rxLost >= 1<<26:
 		why = "rotating " + transportName[t] + " session"
-	case c.prev.id != 0 && now.After(c.until):
+	case c.prev.id != 0 && now.Sub(c.since) >= overlap:
 		if trial {
+			if s.rxPackets == 0 {
+				return nil // an idle handshake hasn't tested the data path
+			}
 			log.Print("udp trial succeeded")
-			c.backoff = minBackoff
 		}
 		c.drop(c.prev.id)
 		c.prev = session{}
@@ -163,13 +164,22 @@ func (c *client) tick() error {
 	if err != nil {
 		log.Printf("connect %s: %v", transportName[t], err)
 		if t == transportUDP && !udp {
-			c.backoff = min(2*c.backoff, maxBackoff)
-			c.udpAt = now.Add(c.backoff)
+			c.scheduleUDP(time.Now())
 		}
 		return nil
 	}
 	log.Print(why)
 	return c.promote(next)
+}
+
+func (c *client) scheduleUDP(now time.Time) {
+	// Surviving the overlap isn't recovery: a flaky UDP path can relapse
+	// minutes later. Time spent on TCP must not erase that history either.
+	if c.cur.transport == transportUDP && now.Sub(c.since) >= maxBackoff {
+		c.backoff = 0
+	}
+	c.backoff = min(max(minBackoff, 2*c.backoff), maxBackoff)
+	c.udpAt = now.Add(c.backoff)
 }
 
 func (c *client) degraded(b sessionStats) bool {
@@ -198,10 +208,11 @@ func (c *client) promote(s session) error {
 	if c.prev.id != 0 && c.prev.id != s.id {
 		c.drop(c.prev.id)
 	}
+	now := time.Now()
 	if s.transport == transportTCP && c.cur.transport != transportTCP {
-		c.udpAt = time.Now().Add(c.backoff)
+		c.scheduleUDP(now)
 	}
-	c.prev, c.cur, c.until, c.hist = c.cur, s, time.Now().Add(overlap), nil
+	c.prev, c.cur, c.since, c.hist = c.cur, s, now, nil
 	return nil
 }
 
@@ -270,9 +281,14 @@ func (c *client) connectUDP(ctx context.Context, s *session) (err error) {
 		udp.Close()
 		return err
 	}
-	// Keep the reader until QUIC finishes acknowledging the handshake. The
-	// kernel holds its own socket reference after a successful handoff.
-	context.AfterFunc(qc.Context(), func() { udp.Close() })
+	// quic-go can still answer late packets for three probe timeouts after
+	// Context is done (RFC 9000 §10.2). Closing the port first sends ICMP instead.
+	context.AfterFunc(qc.Context(), func() {
+		rtt := qc.ConnectionStats()
+		pto := rtt.SmoothedRTT + max(4*rtt.MeanDeviation, time.Millisecond)
+		time.Sleep(3 * pto)
+		udp.Close()
+	})
 	defer func() {
 		if err != nil {
 			qc.CloseWithError(0, "")

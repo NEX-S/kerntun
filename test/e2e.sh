@@ -231,11 +231,19 @@ check "6. iperf3 download over TCP ${tcp} Mbit/s (want ~100)" 'near $tcp 100'
 check "6. coalesced TLS records (length >= 8KB) on the wire" 'wait $bigrec'
 check "6. TLS 17 03 03 records on TCP/443" 'wifi3 "tcp port 443 and tcp[((tcp[12]&0xf0)>>2):2]=0x1703 and tcp[((tcp[12]&0xf0)>>2)+2]=0x03"'
 check "6. server reaps the starved UDP session after 90s" 'wait_for 120 "grep -q \"laptop: session .* dead: connection timed out\" \"\$T/server.log\""'
-ns isp nft delete table inet block
+ns isp nft flush chain inet block f
 # A trial that fires while UDP is still blocked backs off 2 minutes first.
 check "6. UDP trial brings UDP back" 'wait_for 180 "grep -q \"udp trial succeeded\" \"\$clog\""'
 check "6. ping over UDP again" 'ping -c3 -W2 8.8.8.8'
 check "6. UDP/443 carries the data again" 'wifi3 "udp port 443"'
+
+# UDP fails after the trial has already released the old TCP session.
+trials=$(grep -c 'udp trial$' "$clog")
+ns isp nft add rule inet block f ip daddr 203.0.113.1 udp dport 443 drop
+check "6. late UDP relapse falls back to TCP" 'wait_for 20 "[ \"\$(grep -c \"switching to tcp\" \"\$clog\")\" -ge 2 ]"'
+ns isp nft delete table inet block
+download=$(mbit -R -b 1M -t 70)
+check "6. TCP download survives the old one-minute retry" 'near "$download" 1 && [ "$(grep -c "udp trial$" "$clog")" = "$trials" ]'
 kill $pinger
 # The server's answer to the client's last passive reply is still up to 50 ms out. Let it
 # land before kt0 goes, or it meets a closed port and the client answers with ICMP.
