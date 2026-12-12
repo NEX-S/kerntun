@@ -20,7 +20,7 @@ mbit() { iperf3 -c 8.8.8.8 -f m "$@" | awk '/receiver/ { print $7 }'; }
 near() { awk -v r="$1" -v t="$2" 'BEGIN { exit !(r >= .75 * t && r <= 1.03 * t) }'; } # rate $1 is about $2
 from() { [ "$(ncat --recv-only -w3 "$1" 7)" = "$2" ]; }                           # the echo server at $1 sees us as $2
 answer() { [ "$(dig +short +time=2 +tries=1 @10.99.0.2 "$1")" = "$2" ]; }          # the smart-mode resolver answers $1 with $2
-decoy() { ns physical curl -sk "$@" https://203.0.113.1/ | grep -q "decoy site"; }
+decoy() { ns physical timeout 8 curl -sk "$@" https://203.0.113.1/ | grep -q "decoy site"; }
 wifi3() { [ "$(ns physical timeout 5 tcpdump -ni wifi0 -c3 "$1" 2>/dev/null | wc -l)" = 3 ]; } # 3 packets on wifi0 match $1
 no_packets() { local packets; packets=$(tcpdump -nr "$1" "$2") && [ -z "$packets" ]; }
 same_as_srv() { # nmap finds the same ports from here as from srv
@@ -50,7 +50,15 @@ start_client() {
 set -e
 mkdir -p "$T/bin" /var/lib/kerntun "$T/site"
 mount -t tmpfs tmpfs /var/lib/kerntun
-printf '#!/bin/sh\necho "$*" >>%s/resolvectl.log\n' "$T" >"$T/bin/resolvectl"
+export T
+cat >"$T/bin/resolvectl" <<'EOF'
+#!/bin/sh
+echo "$*" >>"$T/resolvectl.log"
+if [ "$1" = dns ] && [ -e "$T/pause" ]; then
+	touch "$T/paused"
+	while [ -e "$T/pause" ]; do sleep .05; done
+fi
+EOF
 chmod +x "$T/bin/resolvectl"
 export PATH=$T/bin:$PATH
 modprobe udp_tunnel
@@ -80,6 +88,19 @@ ip -n c2phys route add default via 198.51.100.1
 ip -n srv route add default via 203.0.113.2
 ns isp sysctl -qw net.ipv4.ip_forward=1
 for a in 8.8.8.8 114.114.114.114 223.5.5.5; do ip -n isp addr add $a/32 dev lo; done
+
+# A second, unmanaged exit with more specific routes than the default.
+ip link add extra type veth peer name extra1 netns lan
+ip link set extra up
+ip -n lan link set extra1 up
+ns lan sysctl -qw net.ipv6.conf.extra1.disable_ipv6=0
+ip addr add 192.0.2.33/30 dev extra
+ip -n lan addr add 192.0.2.34/30 dev extra1
+ip -6 addr add 2001:db8:10::1/64 dev extra nodad
+ip -n lan -6 addr add 2001:db8:10::2/64 dev extra1 nodad
+ping -qc1 -W1 192.0.2.34 >/dev/null
+ping -qc1 -W1 2001:db8:10::2 >/dev/null
+./kerntun guard
 
 cat >"$T/dns.py" <<-'PY'
 	# Answer with an address, or with the sender's IPv4 address when ANSWER is "source".
@@ -151,6 +172,7 @@ sleep 1
 check "1. target sees the server WAN address (icmp)" 'tcpdump -nr "$T/icmp.pcap" "src 203.0.113.1 and dst 8.8.8.8" | grep -q .'
 check "1. target sees the server WAN address (tcp)" 'from 8.8.8.8 203.0.113.1'
 check "1. global DNS works without smart-mode lists" '[ "$(dig +short +time=2 +tries=1 @10.99.0.1 a.cn.test)" = 2.2.2.2 ]'
+check "1. additional IPv4 and IPv6 routes cannot bypass kt0" '! ping -qc1 -W1 192.0.2.34 && ! ping -qc1 -W1 2001:db8:10::2'
 
 # The QUIC connection idles out at 30s; the kernel heartbeats must keep the
 # session alive on both sides well past the 90s liveness timeout.
@@ -198,6 +220,12 @@ client2=$!
 check "11. second client is up" 'wait_for 20 "grep -q \"connected over\" \"\$T/client-2.log\""'
 check "11. second client's traffic leaves from the server" '[ "$(ns c2 ncat --recv-only -w3 8.8.8.8 7)" = 203.0.113.1 ]'
 check "11. first client still works" 'from 8.8.8.8 203.0.113.1'
+ns isp nft 'add table inet loss; add chain inet loss f { type filter hook forward priority 0; }; add rule inet loss f iifname "phys2" udp dport 443 numgen inc mod 3 0 drop'
+ns c2 ping -qi .008 8.8.8.8 >/dev/null &
+traffic=$!
+check "11. one-way upstream loss switches the second client to TCP" 'wait_for 12 "grep -q \"switching to tcp\" \"\$T/client-2.log\"" && ns c2 ping -qc2 -W1 8.8.8.8'
+kill $traffic
+ns isp nft delete table inet loss
 kill $client2
 ip -n c2 link del kt0
 
@@ -237,21 +265,23 @@ check "6. UDP trial brings UDP back" 'wait_for 180 "grep -q \"udp trial succeede
 check "6. ping over UDP again" 'ping -c3 -W2 8.8.8.8'
 check "6. UDP/443 carries the data again" 'wifi3 "udp port 443"'
 
-# UDP fails after the trial has already released the old TCP session.
+# Only full-size UDP packets fail after the trial has released the old TCP session.
 trials=$(grep -c 'udp trial$' "$clog")
-ns isp nft add rule inet block f ip daddr 203.0.113.1 udp dport 443 drop
-check "6. late UDP relapse falls back to TCP" 'wait_for 20 "[ \"\$(grep -c \"switching to tcp\" \"\$clog\")\" -ge 2 ]"'
+ip -n isp link set to-srv mtu 1334
+check "6. full-size inner packet fits at PMTU 1334" 'ping -q -M do -s 1252 -c2 -W1 8.8.8.8'
+ip -n isp link set to-srv mtu 1333
+check "6. PMTU 1333: fall back to TCP and recover full-size traffic" 'wait_for 12 "[ \"\$(grep -c \"switching to tcp\" \"\$clog\")\" -ge 2 ]" && ping -q -M do -s 1252 -c2 -W1 8.8.8.8'
+ip -n isp link set to-srv mtu 1500
+ip -n physical route flush cache
 ns isp nft delete table inet block
 download=$(mbit -R -b 1M -t 70)
 check "6. TCP download survives the old one-minute retry" 'near "$download" 1 && [ "$(grep -c "udp trial$" "$clog")" = "$trials" ]'
 kill $pinger
-# The server's answer to the client's last passive reply is still up to 50 ms out. Let it
-# land before kt0 goes, or it meets a closed port and the client answers with ICMP.
-sleep 1
 
 # ---- fail closed ---------------------------------------------------------------------------------
 kill -9 $client
 ip link del kt0
+check "8. guard survives daemon and device removal" '! ping -qc1 -W1 192.0.2.34 && ! ping -qc1 -W1 2001:db8:10::2'
 check "8. kt0 gone: unreachable" 'ping -c1 -W1 8.8.8.8 2>&1 | grep -qi unreachable'
 ip link add kt0 type kerntun
 ip addr add 10.99.0.2 peer 10.99.0.1 dev kt0
@@ -265,9 +295,10 @@ kill $lan_capture
 wait $capture
 wait $lan_capture
 n=$(tcpdump -nr "$T/wifi.pcap" 2>/dev/null | wc -l)
-# What is left on the Wi-Fi veth once ARP and the tunnel's outer 5-tuple are removed:
-unexpected=$(tcpdump -nnr "$T/wifi.pcap" -c5 'not arp and not (host 192.0.2.2 and host 203.0.113.1 and (tcp or udp) and port 443)') || exit 1
-check "4. zero leak on the Wi-Fi veth ($n packets, all outer 5-tuple or ARP)" '[ $n -gt 100 ] && [ -z "$unexpected" ]'
+# The PMTU test also generates inbound ICMP fragmentation-needed messages.
+unexpected=$(tcpdump -nnr "$T/wifi.pcap" -c5 'not arp and not (host 192.0.2.2 and host 203.0.113.1 and (tcp or udp) and port 443)
+  and not (src host 192.0.2.1 and dst host 192.0.2.2 and icmp[0:2] = 0x0304 and icmp[6:2] = 1333)') || exit 1
+check "4. no application traffic outside the tunnel on Wi-Fi ($n packets)" '[ $n -gt 100 ] && [ -z "$unexpected" ]'
 [ -z "$unexpected" ] || printf '%s\n' "$unexpected"
 check "4. ordinary UDP to the VPN endpoint was not sent directly" \
   'no_packets "$T/wifi.pcap" "udp dst port 443 and udp[4:2] = 16 and udp[8:4] = 0x4b542d50"'
@@ -305,16 +336,18 @@ sleep .3
 printf before >&8
 check "9. connected UDP socket reaches LAN before switch" 'wait $sniff'
 tc qdisc change dev kt0 root cake bandwidth 41mbit
+touch "$T/pause"
 echo global >/var/lib/kerntun/mode
 kill -HUP $client
+check "9. smart DNS stops before resolver reconfiguration" 'wait_for 5 "test -e \"\$T/paused\"" && [ -z "$(ss -Hlnut "src 10.99.0.2:53")" ]'
+rm "$T/pause"
 check "9. a reload back to global keeps the session: CN target through the tunnel" 'wait_for 5 "from 114.114.114.114 203.0.113.1" && [ $(grep -c "connected over" "$clog") = 1 ]'
 ns lan timeout 3 tcpdump -ni eth0 -c1 'udp dst port 17001' >/dev/null 2>&1 &
 sniff=$!
 sleep .3
-printf after >&8
+printf after >&8 2>/dev/null
 exec 8>&-
 check "9. pre-existing smart socket cannot keep its LAN bypass" 'wait $sniff; [ $? = 124 ]'
-check "9. smart DNS listener is no longer active" 'listeners=$(ss -Hlnut "src 10.99.0.2:53") && [ -z "$listeners" ]'
 check "9. reload leaves the live shaper untouched" 'tc qdisc show dev kt0 | grep -q "bandwidth 41Mbit"'
 
 # ---- teardown: the server's QUIC socket must survive losing its kernel hook, and the module must unload

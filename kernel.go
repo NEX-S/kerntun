@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"os"
 	"syscall"
 	"time"
 
@@ -14,15 +15,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Session states mirror kmod/uapi.h.
-const (
-	_ = iota // alive
-	stateRotate
-	stateLimit
-	stateDead
-)
+// Must match kmod/uapi.h.
+const kernelVersion = 3
 
-// Commands and attributes mirror kmod/uapi.h (attribute 1 is the 64-bit padding).
 const (
 	cmdSessionNew = 1 + iota
 	cmdSessionDel
@@ -31,80 +26,70 @@ const (
 )
 
 const (
-	attrIfindex = 2 + iota
+	attrIfname = 1 + iota
 	attrFD
 	attrTx
 	attrRx
 	attrRemote
 	attrSessionID
-	attrTxSession
-	_ // KT_A_SESSION: nested, one per session
-	attrTxPackets
-	attrRxPackets
-	attrRxLost
-	attrState
-	attrError
 )
 
 type sessionStats struct {
-	id                           uint32
-	txPackets, rxPackets, rxLost uint64
-	state                        uint8
-	err                          error // why a stateDead session died
+	ID, TX, RX, Next, Errno, Limit uint32
+	PeerRX, PeerNext, Missed       uint32
 }
 
 // kernel talks to the kerntun genetlink family. Its methods are safe for
 // concurrent use.
 type kernel struct {
 	conn   *genetlink.Conn
-	family genetlink.Family
+	family uint16
 }
 
-// openKernel connects from the calling thread's network namespace, which is
-// where the kt devices' ifindexes are resolved.
 func openKernel() (*kernel, error) {
 	conn, err := genetlink.Dial(nil)
 	if err != nil {
 		return nil, err
 	}
 	family, err := conn.GetFamily("kerntun")
+	if err == nil && family.Version != kernelVersion {
+		err = fmt.Errorf("kerntun kernel API v%d, need v%d: reload the matching module", family.Version, kernelVersion)
+	}
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
-	return &kernel{conn, family}, nil
+	return &kernel{conn, family.ID}, nil
 }
 
-// exec sends a command. Commands without a reply message are acknowledged instead.
-func (k *kernel) exec(cmd uint8, flags netlink.HeaderFlags, ae *netlink.AttributeEncoder) ([]byte, error) {
+func (k *kernel) exec(cmd uint8, flags netlink.HeaderFlags, ae *netlink.AttributeEncoder) (*netlink.AttributeDecoder, error) {
 	data, err := ae.Encode()
 	if err != nil {
 		return nil, err
 	}
 	msgs, err := k.conn.Execute(genetlink.Message{
-		Header: genetlink.Header{Command: cmd, Version: k.family.Version},
+		Header: genetlink.Header{Command: cmd, Version: kernelVersion},
 		Data:   data,
-	}, k.family.ID, netlink.Request|flags)
-	if err != nil {
+	}, k.family, netlink.Request|flags)
+	if err != nil || flags == netlink.Acknowledge {
 		return nil, err
 	}
-	return msgs[0].Data, nil
+	return netlink.NewAttributeDecoder(msgs[0].Data)
 }
 
 // sessionNew hands the socket fd and keys to the kernel. remote is used by UDP
 // sessions only.
-func (k *kernel) sessionNew(ifindex, fd int, keys *sessionKeys, remote netip.AddrPort) (uint32, error) {
+func (k *kernel) sessionNew(dev string, fd int, keys *sessionKeys, remote netip.AddrPort) (uint32, error) {
 	ae := netlink.NewAttributeEncoder()
-	ae.Uint32(attrIfindex, uint32(ifindex))
+	ae.String(attrIfname, dev)
 	ae.Uint32(attrFD, uint32(fd))
 	ae.Bytes(attrTx, keys.tx[:])
 	ae.Bytes(attrRx, keys.rx[:])
-	ae.Bytes(attrRemote, sockaddr(remote))
-	data, err := k.exec(cmdSessionNew, 0, ae)
-	if err != nil {
-		return 0, err
+	if remote.IsValid() {
+		ip := remote.Addr().As4()
+		ae.Uint64(attrRemote, uint64(binary.BigEndian.Uint32(ip[:]))<<16|uint64(remote.Port()))
 	}
-	ad, err := netlink.NewAttributeDecoder(data)
+	ad, err := k.exec(cmdSessionNew, 0, ae)
 	if err != nil {
 		return 0, err
 	}
@@ -112,68 +97,46 @@ func (k *kernel) sessionNew(ifindex, fd int, keys *sessionKeys, remote netip.Add
 	return ad.Uint32(), ad.Err()
 }
 
-func (k *kernel) sessionDel(ifindex int, id uint32) error {
+func (k *kernel) sessionDel(dev string, id uint32) error {
+	return k.set(dev, cmdSessionDel, attrSessionID, id)
+}
+
+func (k *kernel) set(dev string, cmd uint8, attr uint16, value uint32) error {
 	ae := netlink.NewAttributeEncoder()
-	ae.Uint32(attrIfindex, uint32(ifindex))
-	ae.Uint32(attrSessionID, id)
-	_, err := k.exec(cmdSessionDel, netlink.Acknowledge, ae)
+	ae.String(attrIfname, dev)
+	ae.Uint32(attr, value)
+	_, err := k.exec(cmd, netlink.Acknowledge, ae)
 	return err
 }
 
-// devSet selects the session the device sends on; the device stops following then.
-func (k *kernel) devSet(ifindex int, txSession uint32) error {
-	ae := netlink.NewAttributeEncoder()
-	ae.Uint32(attrIfindex, uint32(ifindex))
-	ae.Uint32(attrTxSession, txSession)
-	_, err := k.exec(cmdDevSet, netlink.Acknowledge, ae)
-	return err
+func (k *kernel) watch(dev string) (*os.File, error) {
+	fd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), dev)
+	if err := k.set(dev, cmdDevSet, attrFD, uint32(fd)); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
-func (k *kernel) devGet(ifindex int) ([]sessionStats, error) {
+func (k *kernel) devGet(dev string) ([]sessionStats, error) {
 	ae := netlink.NewAttributeEncoder()
-	ae.Uint32(attrIfindex, uint32(ifindex))
-	data, err := k.exec(cmdDevGet, 0, ae)
+	ae.String(attrIfname, dev)
+	ad, err := k.exec(cmdDevGet, 0, ae)
 	if err != nil {
 		return nil, err
 	}
-	ad, err := netlink.NewAttributeDecoder(data)
-	if err != nil {
-		return nil, err
-	}
-	var sessions []sessionStats
-	for ad.Next() {
-		ad.Nested(func(nad *netlink.AttributeDecoder) error {
-			var s sessionStats
-			for nad.Next() {
-				switch nad.Type() {
-				case attrSessionID:
-					s.id = nad.Uint32()
-				case attrTxPackets:
-					s.txPackets = nad.Uint64()
-				case attrRxPackets:
-					s.rxPackets = nad.Uint64()
-				case attrRxLost:
-					s.rxLost = nad.Uint64()
-				case attrState:
-					s.state = nad.Uint8()
-				case attrError:
-					s.err = syscall.Errno(nad.Uint32())
-				}
-			}
-			sessions = append(sessions, s)
-			return nil
+	sessions := make([]sessionStats, ad.Len())
+	for i := 0; ad.Next(); i++ {
+		ad.Do(func(b []byte) error {
+			_, err := binary.Decode(b, binary.NativeEndian, &sessions[i])
+			return err
 		})
 	}
 	return sessions, ad.Err()
-}
-
-// sockaddr encodes a struct sockaddr_in; the zero AddrPort gives the zero address.
-func sockaddr(a netip.AddrPort) []byte {
-	b := make([]byte, 16)
-	binary.NativeEndian.PutUint16(b, syscall.AF_INET)
-	binary.BigEndian.PutUint16(b[2:], a.Port())
-	copy(b[4:], a.Addr().AsSlice())
-	return b
 }
 
 // withFD runs f while c's file descriptor is guaranteed to stay open.
@@ -189,20 +152,17 @@ func withFD(c syscall.Conn, install func(fd int) (uint32, error)) (uint32, error
 	return id, err
 }
 
-func (k *kernel) installUDP(ifindex int, conn *net.UDPConn, keys *sessionKeys, remote netip.AddrPort) (uint32, error) {
+func (k *kernel) installUDP(dev string, conn *net.UDPConn, keys *sessionKeys, remote netip.AddrPort) (uint32, error) {
 	return withFD(conn, func(fd int) (uint32, error) {
-		return k.sessionNew(ifindex, fd, keys, remote)
+		return k.sessionNew(dev, fd, keys, remote)
 	})
 }
 
-// installTCP sets the DESIGN 4.3 socket options on conn, for sending at tx and
-// receiving at rx Mbit/s, and hands it to the kernel. The caller closes conn
-// afterwards; the kernel keeps its own reference.
-func (k *kernel) installTCP(ifindex int, conn *net.TCPConn, keys *sessionKeys, tx, rx int) (uint32, error) {
+// Leave congestion control to Linux. CAKE shapes the device, not individual flows.
+func (k *kernel) installTCP(dev string, conn *net.TCPConn, keys *sessionKeys, tx, rx int) (uint32, error) {
 	tx, rx = tx*125000, rx*125000 // bytes per second
 	return withFD(conn, func(fd int) (uint32, error) {
 		for _, o := range []struct{ level, opt, val int }{
-			{unix.SOL_SOCKET, unix.SO_MAX_PACING_RATE, tx * 105 / 100}, // above cake's rate: the queue stays in cake
 			{unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, tx * 2 * 300 / 1000},
 			{unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, rx * 2 * 300 / 1000},
 			{unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, 128 << 10},
@@ -216,9 +176,6 @@ func (k *kernel) installTCP(ifindex int, conn *net.TCPConn, keys *sessionKeys, t
 				return 0, fmt.Errorf("setsockopt %d/%d: %w", o.level, o.opt, err)
 			}
 		}
-		if err := unix.SetsockoptString(fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, "kerntun"); err != nil {
-			return 0, fmt.Errorf("TCP_CONGESTION: %w", err)
-		}
-		return k.sessionNew(ifindex, fd, keys, netip.AddrPort{})
+		return k.sessionNew(dev, fd, keys, netip.AddrPort{})
 	})
 }

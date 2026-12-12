@@ -4,94 +4,60 @@
 #include <net/icmp.h>
 #include <net/genetlink.h>
 #include <net/rtnetlink.h>
-#include <net/tcp.h>
 #include <uapi/linux/if_arp.h>
 
 #include "kerntun.h"
 
-static void kt_set_state(struct kt_session *s, u8 state)
+int kt_select(struct kt_session *s, bool rollback)
 {
-	u8 old = READ_ONCE(s->state);
+	struct kt_dev *kt = s->kt;
 
-	while (old < state && !try_cmpxchg(&s->state, &old, state))
-		;
+	guard(spinlock_bh)(&kt->tx_lock);
+	if (kt_exhausted(s))
+		return -ENOTCONN;
+	if (kt->death_event) {
+		/* A TCP rollback retires even a trial whose first UDP report is late. */
+		if (!rollback && s->id <= kt->selected)
+			return 0;
+		WRITE_ONCE(kt->selected, rollback ? READ_ONCE(kt->last_id) : s->id);
+	}
+	rcu_assign_pointer(kt->tx, s);
+	netif_wake_queue(kt->dev);
+	return 0;
 }
 
-/* Takes the next packet or record number. False once the session is used up. */
-bool kt_tx_seq(struct kt_session *s, u64 *seq)
+/* An in-flight receive must not reselect a dead or detached session. */
+static bool kt_stop(struct kt_session *s, int err)
 {
-	*seq = atomic64_fetch_inc(&s->tx_seq);
-	if (*seq >= KT_LIMIT_SEQ) {
-		kt_set_state(s, KT_LIMIT);
+	struct kt_dev *kt = s->kt;
+
+	guard(spinlock_bh)(&kt->tx_lock);
+	if (s->error)
 		return false;
+	WRITE_ONCE(s->error, err);
+	if (rcu_access_pointer(kt->tx) == s) {
+		RCU_INIT_POINTER(kt->tx, NULL);
+		netif_wake_queue(kt->dev);
 	}
-	if (*seq >= KT_ROTATE_SEQ)
-		kt_set_state(s, KT_ROTATE);
 	return true;
 }
 
 void kt_session_dead(struct kt_session *s, int err)
 {
-	if (READ_ONCE(s->state) != KT_DEAD) {
-		WRITE_ONCE(s->error, err);
-		kt_set_state(s, KT_DEAD);
-	}
-	netif_wake_queue(s->kt->dev);
-}
-
-int kt_session_add(struct kt_dev *kt, struct kt_session *s)
-{
-	struct sock *sk = s->sock->sk;
-	int err;
-
-	if (sk->sk_family != AF_INET)
-		return -EAFNOSUPPORT;
-	s->kt = kt;
-	s->udp = sk_is_udp(sk);
-	err = s->udp ? kt_udp_attach(s) : kt_tcp_attach(s);
-	if (err)
-		return err;
-	s->id = ++kt->last_id;
-	list_add_tail(&s->node, &kt->sessions);
-	return 0;
+	if (kt_stop(s, err) && s->kt->death_event)
+		eventfd_signal(s->kt->death_event);
 }
 
 void kt_session_del(struct kt_session *s)
 {
-	struct kt_dev *kt = s->kt;
-
 	list_del(&s->node);
-	if (rcu_access_pointer(kt->tx) == s)
-		RCU_INIT_POINTER(kt->tx, NULL);
-	netif_wake_queue(kt->dev);
-
+	kt_stop(s, ECANCELED);
 	if (s->udp)
 		kt_udp_detach(s);
 	else
 		kt_tcp_detach(s);
-	synchronize_rcu();
-	/* a packet received during the detach may have made it tx again */
-	if (rcu_access_pointer(kt->tx) == s) {
-		RCU_INIT_POINTER(kt->tx, NULL);
-		synchronize_rcu();
-	}
-	if (s->udp)
-		kt_udp_free(s);
-	else
-		kt_tcp_free(s);
-
 	sockfd_put(s->sock);
 	kfree_sensitive(s);
-}
-
-/* Linear, private, with room for the transport's header and tag. */
-static int kt_skb_prep(struct sk_buff *skb)
-{
-	if (skb_linearize(skb))
-		return -ENOMEM;
-	if (skb_cloned(skb) || skb_headroom(skb) < KT_HEADROOM || skb_tailroom(skb) < KT_TAILROOM)
-		return pskb_expand_head(skb, KT_HEADROOM, KT_TAILROOM, GFP_ATOMIC);
-	return 0;
 }
 
 /* Hands a decrypted inner packet to the device. Consumes skb. */
@@ -103,10 +69,8 @@ void kt_recv(struct kt_session *s, struct sk_buff *skb)
 
 	/* process context for TCP */
 	local_bh_disable();
-	if (READ_ONCE(kt->follow) && rcu_access_pointer(kt->tx) != s) {
-		rcu_assign_pointer(kt->tx, s);
-		netif_wake_queue(dev);
-	}
+	if (kt->death_event && s->id > READ_ONCE(kt->selected))
+		kt_select(s, false);
 	skb_scrub_packet(skb, true);
 	skb_clear_hash(skb);
 	skb->dev = dev;
@@ -126,11 +90,11 @@ static netdev_tx_t kt_xmit(struct sk_buff *skb, struct net_device *dev)
 	struct kt_session *s;
 	struct sk_buff *next;
 
-	rcu_read_lock();
+	guard(rcu)();
 	s = rcu_dereference(kt->tx);
 	if (skb->protocol != htons(ETH_P_IP))
 		goto drop;
-	if (!s || READ_ONCE(s->state) >= KT_LIMIT) {
+	if (!s || kt_exhausted(s)) {
 		icmp_ndo_send(skb, ICMP_DEST_UNREACH, ICMP_HOST_UNREACH, 0);
 		goto drop;
 	}
@@ -148,7 +112,9 @@ static netdev_tx_t kt_xmit(struct sk_buff *skb, struct net_device *dev)
 		int err;
 
 		skb_mark_not_on_list(skb);
-		err = kt_skb_prep(skb);
+		err = skb->len > KT_MTU ? -EMSGSIZE : skb_linearize(skb);
+		if (!err)
+			err = skb_ensure_writable_head_tail(skb, dev);
 		if (!err && skb->ip_summed == CHECKSUM_PARTIAL)
 			err = skb_checksum_help(skb);
 		if (err)
@@ -158,12 +124,10 @@ static netdev_tx_t kt_xmit(struct sk_buff *skb, struct net_device *dev)
 		if (err)
 			dev_dstats_tx_dropped(dev);
 	}
-	rcu_read_unlock();
 	return NETDEV_TX_OK;
 drop:
 	dev_dstats_tx_dropped(dev);
 	kfree_skb(skb);
-	rcu_read_unlock();
 	return NETDEV_TX_OK;
 }
 
@@ -172,7 +136,7 @@ static int kt_dev_init(struct net_device *dev)
 	struct kt_dev *kt = netdev_priv(dev);
 
 	kt->dev = dev;
-	kt->follow = true;
+	spin_lock_init(&kt->tx_lock);
 	INIT_LIST_HEAD(&kt->sessions);
 	return gro_cells_init(&kt->gro_cells, dev);
 }
@@ -184,6 +148,10 @@ static void kt_dev_uninit(struct net_device *dev)
 
 	list_for_each_entry_safe(s, tmp, &kt->sessions, node)
 		kt_session_del(s);
+	if (kt->death_event) {
+		eventfd_signal(kt->death_event);
+		eventfd_ctx_put(kt->death_event);
+	}
 	gro_cells_destroy(&kt->gro_cells);
 }
 
@@ -206,7 +174,8 @@ static void kt_setup(struct net_device *dev)
 	dev->type = ARPHRD_NONE;
 	/* no IFF_MULTICAST: keeps mDNS and LLMNR out of the tunnel */
 	dev->flags = IFF_POINTOPOINT | IFF_NOARP;
-	dev->mtu = KT_MTU;
+	dev->priv_flags |= IFF_NO_ADDRCONF;
+	dev->mtu = dev->max_mtu = KT_MTU;
 	dev->needed_headroom = KT_HEADROOM;
 	dev->needed_tailroom = KT_TAILROOM;
 	dev->lltx = true;
@@ -226,20 +195,12 @@ static int __init kt_module_init(void)
 	int err;
 
 	kt_tcp_init();
-	err = tcp_register_congestion_control(&kt_cc_ops);
-	if (err)
-		return err;
 	err = rtnl_link_register(&kt_link_ops);
 	if (err)
-		goto cc;
+		return err;
 	err = genl_register_family(&kt_genl_family);
 	if (err)
-		goto link;
-	return 0;
-link:
-	rtnl_link_unregister(&kt_link_ops);
-cc:
-	tcp_unregister_congestion_control(&kt_cc_ops);
+		rtnl_link_unregister(&kt_link_ops);
 	return err;
 }
 
@@ -247,7 +208,6 @@ static void __exit kt_module_exit(void)
 {
 	genl_unregister_family(&kt_genl_family);
 	rtnl_link_unregister(&kt_link_ops);
-	tcp_unregister_congestion_control(&kt_cc_ops);
 }
 
 module_init(kt_module_init);

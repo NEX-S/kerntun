@@ -100,13 +100,24 @@ PY
 )
 read -r address psk pin <<<"$registration"
 
+echo "== fetching client files"
+# The VPS can reach GitHub before the tunnel is up. Stage the whole set before replacing anything.
+vps bash -s <<'EOF' | tar -C "$tmp" -xf -
+set -eu
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+cd "$d"
+curl -fsS --fail-early --parallel --parallel-immediate --remote-name-all \
+	https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/accelerated-domains.china.conf \
+	https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt
+tar -cf - accelerated-domains.china.conf china.txt -C /usr/local/bin kerntun -C /usr/src kerntun-1
+EOF
+
 echo "== installing"
 sudo dnf install -y -q dkms "kernel-devel-$(uname -r)" iw iproute-tc
-vps cat /usr/local/bin/kerntun >"$tmp/kerntun"
 if [ -e /var/lib/dkms/kerntun/1 ]; then sudo dkms remove kerntun/1 --all >/dev/null; fi
 sudo rm -rf /usr/src/kerntun-1
-sudo mkdir /usr/src/kerntun-1
-vps tar -C /usr/src/kerntun-1 -cf - . | sudo tar -C /usr/src/kerntun-1 -xf -
+sudo cp -R "$tmp/kerntun-1" /usr/src/
 sudo dkms add kerntun/1 >/dev/null
 sudo dkms install kerntun/1 >/dev/null
 sudo install -m 0755 "$tmp/kerntun" /usr/local/bin/kerntun
@@ -116,11 +127,6 @@ sudo install -m 0644 polkit/kerntun.rules /etc/polkit-1/rules.d/kerntun.rules
 sudo systemctl daemon-reload
 gnome-extensions pack --force --out-dir "$tmp" --extra-source=icons extension
 gnome-extensions install --force "$tmp/kerntun@nex-s.github.io.shell-extension.zip"
-# Fetched by the VPS: GitHub is often unreachable from here before the tunnel is up.
-for url in https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/accelerated-domains.china.conf \
-	https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt; do
-	vps curl -fsS "$url" >"$tmp/${url##*/}"
-done
 sudo install -D -m 0644 -t /var/lib/kerntun "$tmp/accelerated-domains.china.conf" "$tmp/china.txt"
 [ -e /var/lib/kerntun/mode ] || echo smart | sudo tee /var/lib/kerntun/mode >/dev/null
 sudo install -d -m 0700 /etc/kerntun

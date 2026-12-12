@@ -18,7 +18,7 @@ done
 [[ $mbps =~ ^[1-9][0-9]*$ ]] || { echo "invalid bandwidth: $mbps" >&2; exit 2; }
 ip=$(python3 -c 'import ipaddress, sys; print(ipaddress.IPv4Address(sys.argv[1]))' "${target#*@}")
 cd "$(dirname "$0")"
-src=(Makefile dkms.conf kerntun.h uapi.h main.c udp.c tcp.c crypto.c netlink.c cc.c)
+src=(Makefile dkms.conf kerntun.h uapi.h main.c udp.c tcp.c crypto.c netlink.c)
 
 tmp=$(mktemp -d)
 trap 'ssh -O exit -o ControlPath="$tmp/ssh" "$target" 2>/dev/null || :; rm -rf "$tmp"' EXIT
@@ -86,7 +86,7 @@ mv $d/kerntun /usr/local/bin/kerntun
 mv $d/* /usr/src/kerntun-1/
 dkms add kerntun/1 >/dev/null
 dkms install kerntun/1 >/dev/null
-cat >/etc/systemd/system/kerntun.service <<UNIT
+cat >/etc/systemd/system/kerntun.service <<'UNIT'
 [Unit]
 Wants=network-online.target
 After=network-online.target
@@ -94,8 +94,8 @@ After=network-online.target
 [Service]
 ExecStartPre=modprobe kerntun
 ExecStart=/usr/local/bin/kerntun server /etc/kerntun/server.toml
-# Unloading drops the tunnels with the process, and the next start loads the module just installed.
-ExecStopPost=-modprobe -r kerntun
+ExecStopPost=sh -c 'ip -br link show type kerntun | sed -nE "s/ .*//; s/^kt-[0-9]+$/link del &/p" | ip -batch -'
+ExecStopPost=modprobe -r -w 3000 kerntun
 Restart=always
 
 [Install]

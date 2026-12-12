@@ -2,16 +2,6 @@
 # One-command client:   sudo kerntun-up   |   sudo kerntun-up down
 # The persistent kerntun-up.service owns the physical netns, NetworkManager and kerntun-client.
 set -u
-if [ "${1:-}" = --guard ]; then
-	# Cover both IP families in init before a partially completed interface move.
-	exec nft -f - <<'EOF'
-destroy table inet kerntun_start
-table inet kerntun_start {
-  chain output { type filter hook output priority filter; policy drop; oifname { "lo", "kt0" } accept; }
-  chain forward { type filter hook forward priority filter; policy drop; oifname "kt0" accept; }
-}
-EOF
-fi
 if [ "${1:-}" != --service ]; then
 	case ${1:-} in
 	down) exec systemctl start kerntun-down.service ;;
@@ -36,7 +26,7 @@ down() {
 	local d p phys links
 	say "restoring the original network"
 	if [ ! -e /run/netns/physical ]; then
-		nft destroy table inet kerntun_start
+		nft destroy table inet kerntun_guard
 		return
 	fi
 	rm -f "$rule"
@@ -55,7 +45,7 @@ down() {
 	systemctl daemon-reload
 	systemctl start NetworkManager
 	ip netns del physical
-	nft destroy table inet kerntun_start
+	nft destroy table inet kerntun_guard
 	if [ -d /sys/module/kerntun ]; then
 		modprobe -r kerntun || say "network restored; kerntun module remains loaded"
 	fi
@@ -122,5 +112,4 @@ systemctl start NetworkManager || fail "starting NetworkManager in physical"
 wait_for 60 in_physical ip -4 route get "$(sed -n 's/^server = "\([^"]*\)"/\1/p' /etc/kerntun/client.toml)" || fail "no route to server"
 
 systemctl start kerntun-client || fail "kerntun did not connect"
-nft destroy table inet kerntun_start
 say "kerntun is up (stop: sudo kerntun-up down)"

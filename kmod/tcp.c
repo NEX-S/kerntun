@@ -8,7 +8,8 @@
 #define KT_REC_HDR	5
 #define KT_REC_MAX	((1 << 14) + 256)
 #define KT_APPDATA	0x17	/* TLS content type application_data, also the inner content type */
-#define KT_COALESCE_MAX	(1 << 14)	/* inner bytes per record: a full TLS record */
+/* Include headroom, tag and skb metadata in a 16 KiB allocation on both ends. */
+#define KT_COALESCE_MAX	(SKB_WITH_OVERHEAD(1 << 14) - NET_SKB_PAD - NET_IP_ALIGN - KT_TAILROOM)
 #define KT_COALESCE	msecs_to_jiffies(2)	/* burst packets wait at most this for coalescing */
 /* lockdep: xmit can run inside the rx path of another TCP socket, whose slock is held */
 #define KT_SLOCK_NESTING	2
@@ -25,11 +26,13 @@ static void kt_tcp_fail(struct kt_session *s)
 static void kt_tcp_flush(struct kt_session *s)
 {
 	struct sock *sk = s->sock->sk;
-	struct net_device *dev = s->kt->dev;
+	struct kt_dev *kt = s->kt;
 	struct sk_buff *skb;
 	int n;
 
-	if (READ_ONCE(s->state) == KT_DEAD) {
+	if (skb_queue_empty(&s->tx_queue))
+		return;
+	if (READ_ONCE(s->error)) {
 		__skb_queue_purge(&s->tx_queue);
 		return;
 	}
@@ -44,13 +47,19 @@ static void kt_tcp_flush(struct kt_session *s)
 			if (n > 0)
 				skb_pull(skb, n);
 			/* the kernel has set SOCK_NOSPACE, sk_write_space will come */
-			netif_stop_queue(dev);
+			guard(spinlock_bh)(&kt->tx_lock);
+			if (rcu_access_pointer(kt->tx) == s && !kt_exhausted(s))
+				netif_stop_queue(kt->dev);
 			return;
 		}
 		__skb_unlink(skb, &s->tx_queue);
 		kfree_skb(skb);
 	}
-	netif_wake_queue(dev);
+	if (netif_queue_stopped(kt->dev)) {
+		guard(spinlock_bh)(&kt->tx_lock);
+		if (rcu_access_pointer(kt->tx) == s)
+			netif_wake_queue(kt->dev);
+	}
 }
 
 /* Queues skb's contents as one sealed record. The record number is taken here,
@@ -59,9 +68,9 @@ static void kt_tcp_seal(struct kt_session *s, struct sk_buff *skb)
 {
 	unsigned int len = skb->len;
 	u8 *hdr;
-	u64 seq;
+	u64 seq = atomic64_fetch_inc_relaxed(&s->tx_seq);
 
-	if (!kt_tx_seq(s, &seq)) {
+	if (seq >= KT_TCP_LIMIT) {
 		kfree_skb(skb);
 		return;
 	}
@@ -86,15 +95,34 @@ static void kt_tcp_seal_tail(struct kt_session *s)
 		kt_tcp_seal(s, skb);
 }
 
+/* Select the return path even on a download with no inner uplink. TCP
+ * ordering makes a second empty authenticated record a rollback. */
+int kt_tcp_activate(struct kt_session *s)
+{
+	struct sock *sk = s->sock->sk;
+	struct sk_buff *skb = alloc_skb(KT_REC_HDR + KT_TAILROOM, GFP_KERNEL);
+
+	if (!skb)
+		return -ENOMEM;
+	skb_reserve(skb, KT_REC_HDR);
+	spin_lock_bh(&sk->sk_lock.slock);
+	kt_tcp_seal_tail(s);
+	kt_tcp_seal(s, skb);
+	if (!sock_owned_by_user(sk))
+		kt_tcp_flush(s);
+	spin_unlock_bh(&sk->sk_lock.slock);
+	return kt_exhausted(s) ? -ENOTCONN : 0;
+}
+
 /* Starts a coalescing buffer. False on allocation failure: send uncoalesced. */
 static bool kt_tcp_tail(struct kt_session *s)
 {
 	struct sk_buff *tail;
 
-	tail = alloc_skb(KT_HEADROOM + KT_COALESCE_MAX + 1 + KT_TAG, GFP_ATOMIC);
+	tail = alloc_skb(KT_REC_HDR + KT_COALESCE_MAX + KT_TAILROOM, GFP_ATOMIC);
 	if (!tail)
 		return false;
-	skb_reserve(tail, KT_HEADROOM);
+	skb_reserve(tail, KT_REC_HDR);
 	s->tx_tail = tail;
 	mod_timer(&s->tx_timer, jiffies + KT_COALESCE);
 	return true;
@@ -140,7 +168,7 @@ int kt_tcp_xmit(struct kt_session *s, struct sk_buff *skb)
 	spin_unlock(&sk->sk_lock.slock);
 	dev_dstats_tx_add(s->kt->dev, len);
 	/* a failed seal means the session hit the record-number limit */
-	return READ_ONCE(s->state) >= KT_LIMIT ? -ENOSPC : 0;
+	return kt_exhausted(s) ? -ENOSPC : 0;
 }
 
 static int kt_tcp_parse(struct strparser *strp, struct sk_buff *skb)
@@ -174,7 +202,8 @@ static void kt_tcp_rcv(struct strparser *strp, struct sk_buff *skb)
 		skb_copy_bits(skb, rxm->offset + KT_REC_HDR, skb_put(in, len), len);
 	}
 	consume_skb(skb);
-	if (!in || kt_open(&s->rx, s->rx_next++, in->data, len - KT_TAG, hdr, KT_REC_HDR))
+	if (!in || s->rx_next >= KT_TCP_LIMIT ||
+	    kt_open(&s->rx, s->rx_next, in->data, len - KT_TAG, hdr, KT_REC_HDR))
 		goto fail;
 
 	/* inner plaintext: concatenated IPv4 packets | 0x17 | zero padding */
@@ -184,10 +213,14 @@ static void kt_tcp_rcv(struct strparser *strp, struct sk_buff *skb)
 	if (!in->len || in->data[in->len - 1] != KT_APPDATA)
 		goto fail;
 	skb_trim(in, in->len - 1);
-	if (!in->len)
-		goto fail;
-
-	atomic64_inc(&s->rx_packets);
+	WRITE_ONCE(s->rx_next, s->rx_next + 1);
+	if (!in->len) {
+		if (!s->kt->death_event)
+			goto fail;
+		kt_select(s, s->rx_next > 1);
+		consume_skb(in);
+		return;
+	}
 	/* each IPv4 packet carries its own length; the last one is delivered in place */
 	for (;;) {
 		struct sk_buff *pkt;
@@ -216,51 +249,45 @@ fail:
 
 static void kt_tcp_data_ready(struct sock *sk)
 {
-	struct kt_session *s;
+	guard(rcu)();
+	struct kt_session *s = rcu_dereference_sk_user_data(sk);
 
-	rcu_read_lock();
-	s = rcu_dereference_sk_user_data(sk);
 	if (s)
 		strp_data_ready(&s->strp);
-	rcu_read_unlock();
 }
 
 static void kt_tcp_write_space(struct sock *sk)
 {
-	struct kt_session *s;
+	guard(rcu)();
+	struct kt_session *s = rcu_dereference_sk_user_data(sk);
 
-	rcu_read_lock();
-	s = rcu_dereference_sk_user_data(sk);
 	if (s) {
 		s->write_space(sk);
 		/* the original clears SOCK_NOSPACE once enough has been sent */
-		if (!test_bit(SOCK_NOSPACE, &sk->sk_socket->flags))
+		if (!skb_queue_empty_lockless(&s->tx_queue) &&
+		    !test_bit(SOCK_NOSPACE, &sk->sk_socket->flags))
 			schedule_work(&s->tx_work);
 	}
-	rcu_read_unlock();
 }
 
 static void kt_tcp_state_change(struct sock *sk)
 {
-	struct kt_session *s;
+	guard(rcu)();
+	struct kt_session *s = rcu_dereference_sk_user_data(sk);
 
-	rcu_read_lock();
-	s = rcu_dereference_sk_user_data(sk);
 	if (s && sk->sk_state != TCP_ESTABLISHED)
 		kt_session_dead(s, sk->sk_err ?: ECONNRESET);
-	rcu_read_unlock();
 }
 
 /* release_sock() runs this with sk_lock.slock held, which is what kt_tcp_flush needs */
 static void kt_tcp_release(struct sock *sk)
 {
-	struct kt_session *s;
+	scoped_guard(rcu) {
+		struct kt_session *s = rcu_dereference_sk_user_data(sk);
 
-	rcu_read_lock();
-	s = rcu_dereference_sk_user_data(sk);
-	if (s)
-		kt_tcp_flush(s);
-	rcu_read_unlock();
+		if (s)
+			kt_tcp_flush(s);
+	}
 	tcp_prot.release_cb(sk);
 }
 
@@ -326,10 +353,8 @@ void kt_tcp_detach(struct kt_session *s)
 	sk->sk_prot = &tcp_prot;
 	rcu_assign_sk_user_data(sk, NULL);
 	release_sock(sk);
-}
 
-void kt_tcp_free(struct kt_session *s)
-{
+	synchronize_rcu();
 	strp_done(&s->strp);
 	timer_shutdown_sync(&s->tx_timer);
 	cancel_work_sync(&s->tx_work);

@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -22,7 +25,9 @@ const (
 func run(stdin, cmdline string) error {
 	f := strings.Fields(cmdline)
 	cmd := exec.Command(f[0], f[1:]...)
-	cmd.Stdin = strings.NewReader(stdin)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("%s: %w: %s", cmdline, err, bytes.TrimSpace(out))
 	}
@@ -38,37 +43,45 @@ func sh(cmdlines ...string) error {
 	return nil
 }
 
-func ifindex(name string) (int, error) {
-	ifc, err := net.InterfaceByName(name)
-	if err != nil {
-		return 0, err
+// The outer sockets live in physical. No endpoint exception belongs here.
+func guard(smart bool) error {
+	exits := `"kt0"`
+	if smart {
+		exits += `, "kv0"`
 	}
-	return ifc.Index, nil
+	return run(fmt.Sprintf(`destroy table inet kerntun_guard
+table inet kerntun_guard {
+  chain output { type filter hook output priority filter; policy drop;
+    oifname { "lo", %[1]s } accept
+  }
+  chain forward { type filter hook forward priority filter; policy drop;
+    oifname { %[1]s } accept
+    iifname { %[1]s } ct direction reply ct state established,related meta oifkind { "bridge", "veth" } accept
+  }
+}
+`, exits), "nft -f -")
 }
 
-// readLines returns the non-empty, non-# lines of a file; the upstream domain
-// list keeps disabled entries as # comments.
-func readLines(path string) ([]string, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	all := strings.Split(string(b), "\n")
-	lines := all[:0]
-	for _, l := range all {
-		if l = strings.TrimSpace(l); l != "" && l[0] != '#' {
-			lines = append(lines, l)
-		}
-	}
-	return lines, nil
-}
-
-func (c *client) applyMode() error {
-	mode, err := os.ReadFile(modeFile)
+func (c *client) applyMode(initial bool) error {
+	data, err := os.ReadFile(modeFile)
 	if err != nil {
 		return err
 	}
-	smart := strings.TrimSpace(string(mode)) == "smart"
+	mode := strings.TrimSpace(string(data))
+	smart := mode == "smart"
+	if !smart {
+		if err := guard(false); err != nil {
+			return err
+		}
+		// The direct resolver owns sockets in physical, independent of kv0.
+		if c.stopDNS != nil {
+			c.stopDNS()
+			c.stopDNS = nil
+		}
+		if mode != "global" {
+			return fmt.Errorf("invalid mode %q", mode)
+		}
+	}
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return err
@@ -78,28 +91,21 @@ func (c *client) applyMode() error {
 		hasTunnel = hasTunnel || ifc.Name == "kt0"
 		hasBypass = hasBypass || ifc.Name == "kv0"
 	}
-	// Unplug the direct path before touching the tunnel, resolver or routes.
-	// Deleting the veth pair also removes the routes that refer to it.
 	if !smart && hasBypass {
 		if err := sh("ip link del kv0"); err != nil {
 			return err
 		}
 	}
-	if c.ifindex == 0 {
+	if initial {
+		var create string
 		if !hasTunnel {
-			if err := sh("ip link add kt0 type kerntun"); err != nil {
-				return err
-			}
+			create = "link add kt0 type kerntun\n"
 		}
-		if err := sh("sysctl -w net.ipv6.conf.kt0.disable_ipv6=1",
-			"ip addr replace "+c.cfg.Address.String()+" peer "+serverInner+" dev kt0",
-			"ip link set kt0 up", "ip route replace default dev kt0"); err != nil {
+		if err := run(create+"addr replace "+c.cfg.Address.String()+" peer "+serverInner+" dev kt0\n"+
+			"link set kt0 up\nroute replace default dev kt0\n", "ip -batch -"); err != nil {
 			return err
 		}
 		if err := cake("kt0", c.cfg.Up); err != nil {
-			return err
-		}
-		if c.ifindex, err = ifindex("kt0"); err != nil {
 			return err
 		}
 	}
@@ -109,29 +115,36 @@ func (c *client) applyMode() error {
 			return err
 		}
 		if c.stopDNS == nil {
-			if c.stopDNS, err = startDNS(c.cfg); err != nil {
+			if c.stopDNS, err = c.startDNS(); err != nil {
 				return err
 			}
 		}
 		dns = c.cfg.Address
 	}
-	if err := sh("resolvectl dns kt0 " + dns.String()); err != nil {
+	if err := sh("resolvectl dns kt0 "+dns.String(), "resolvectl domain kt0 ~.",
+		"resolvectl llmnr kt0 no", "resolvectl mdns kt0 no", "resolvectl flush-caches"); err != nil {
 		return err
 	}
-	if !smart && c.stopDNS != nil {
-		c.stopDNS()
-		c.stopDNS = nil
+	if smart {
+		if err := guard(true); err != nil {
+			return err
+		}
 	}
-	return sh("resolvectl domain kt0 ~.", "resolvectl llmnr kt0 no",
-		"resolvectl mdns kt0 no", "resolvectl flush-caches")
+	c.mode = mode
+	return nil
 }
 
 func setupBypass(cfg *ClientConfig, exists bool) error {
-	china, err := readLines(chinaFile)
+	china, err := os.ReadFile(chinaFile)
 	if err != nil {
 		return err
 	}
-	direct := append([]string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", cfg.Server.String() + "/32"}, china...)
+	direct := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", cfg.Server.String() + "/32"}
+	for line := range strings.Lines(string(china)) {
+		if p := strings.TrimSpace(line); p != "" && p[0] != '#' {
+			direct = append(direct, p)
+		}
+	}
 	nft := fmt.Sprintf(`add table inet kerntun
 delete table inet kerntun
 table inet kerntun {
@@ -156,66 +169,62 @@ table inet kerntun {
 			return err
 		}
 	}
-	err = sh("ip addr replace 10.98.0.2/30 dev kv0",
-		"ip -n physical addr replace 10.98.0.1/30 dev kv1",
-		"ip netns exec physical sysctl -w net.ipv4.ip_forward=1",
-		"ip -n physical link set kv1 up", "ip link set kv0 up")
-	if err != nil {
+	if err := sh("ip netns exec physical sysctl -w net.ipv4.ip_forward=1"); err != nil {
+		return err
+	}
+	if err := run("addr replace 10.98.0.1/30 dev kv1\nlink set kv1 up\n", "ip -n physical -batch -"); err != nil {
 		return err
 	}
 	var routes strings.Builder
-	routes.WriteString("route flush dev kv0 proto 98\n")
+	routes.Grow(70 * len(direct))
+	routes.WriteString("addr replace 10.98.0.2/30 dev kv0\nlink set kv0 up\nroute flush dev kv0 proto 98\n")
 	for _, p := range direct {
-		fmt.Fprintf(&routes, "route replace %s via 10.98.0.1 dev kv0 proto 98 metric 4294967295\n", p)
+		routes.WriteString("route replace " + p + " via 10.98.0.1 dev kv0 proto 98 metric 4294967295\n")
 	}
 	return run(routes.String(), "ip -batch -")
 }
 
-// inPhysical runs f on a thread in the physical netns; sockets it creates stay there.
-func inPhysical[T any](f func() (T, error)) (v T, err error) {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		runtime.LockOSThread() // never unlocked: the thread dies with the goroutine
-		var ns *os.File
-		if ns, err = os.Open("/run/netns/physical"); err != nil {
-			return
+// Sockets stay in physical after the calling thread returns to its own namespace.
+func inPhysical[T any](c *client, dial func() (T, error)) (v T, err error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err = unix.Setns(int(c.physical.Fd()), unix.CLONE_NEWNET); err != nil {
+		return v, err
+	}
+	defer func() {
+		if err := unix.Setns(int(c.home.Fd()), unix.CLONE_NEWNET); err != nil {
+			log.Fatalf("restore network namespace: %v", err)
 		}
-		defer ns.Close()
-		if err = unix.Setns(int(ns.Fd()), unix.CLONE_NEWNET); err != nil {
-			return
-		}
-		v, err = f()
 	}()
-	<-done
-	return v, err
+	return dial()
 }
 
 func cake(dev string, mbit int) error {
 	return sh(fmt.Sprintf("tc qdisc replace dev %s root cake bandwidth %dmbit overhead 54", dev, mbit))
 }
 
-// setupServer makes a kt device per client; its cake is set per session, from the client's rate.
-func setupServer(cfg *ServerConfig, peers []peer) error {
-	ifaces, err := net.Interfaces()
+func setupServer(cfg *ServerConfig, peers []*peer) error {
+	data, err := exec.Command("ip", "-j", "link", "show", "type", "kerntun").Output()
 	if err != nil {
 		return err
 	}
-	for _, ifc := range ifaces {
-		if strings.HasPrefix(ifc.Name, "kt-") {
-			if err := sh("ip link del " + ifc.Name); err != nil {
-				return err
-			}
+	var devices []struct{ Ifname string }
+	if err := json.Unmarshal(data, &devices); err != nil {
+		return err
+	}
+	var links strings.Builder
+	for _, dev := range devices {
+		n, ok := strings.CutPrefix(dev.Ifname, "kt-")
+		if _, err := strconv.ParseUint(n, 10, 8); ok && err == nil {
+			fmt.Fprintf(&links, "link del %s\n", dev.Ifname)
 		}
 	}
 	for _, p := range peers {
-		err := sh("ip link add "+p.dev+" type kerntun",
-			"sysctl -w net.ipv6.conf."+p.dev+".disable_ipv6=1",
-			"ip addr add "+serverInner+"/32 peer "+p.address.String()+"/32 dev "+p.dev,
-			"ip link set "+p.dev+" up")
-		if err != nil {
-			return err
-		}
+		fmt.Fprintf(&links, "link add %s type kerntun\naddr add %s/32 peer %s/32 dev %s\nlink set %s up\n",
+			p.dev, serverInner, p.address, p.dev, p.dev)
+	}
+	if err := run(links.String(), "ip -batch -"); err != nil {
+		return err
 	}
 	if err := sh("sysctl -w net.ipv4.ip_forward=1"); err != nil {
 		return err

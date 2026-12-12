@@ -5,21 +5,24 @@
 #include <linux/types.h>
 
 #define KT_GENL_NAME	"kerntun"
-#define KT_GENL_VERSION	1
+#define KT_GENL_VERSION	3
 
 enum {
 	KT_CMD_UNSPEC,
 	KT_CMD_SESSION_NEW,
 	KT_CMD_SESSION_DEL,
-	KT_CMD_DEV_SET,
+	KT_CMD_DEV_SET,		/* client: SESSION_ID to transmit on; server: eventfd for session deaths */
 	KT_CMD_DEV_GET,
 };
 
-enum {
-	KT_ALIVE,
-	KT_ROTATE,	/* tx_seq reached 2^26: userspace should replace the connection */
-	KT_LIMIT,	/* tx_seq reached 2^27: nothing more is sent */
-	KT_DEAD,	/* ERROR says why */
+struct kt_stats {
+	__u32 id;
+	__u32 tx;
+	__u32 rx;
+	__u32 rx_next;	/* UDP high-water mark; TCP: same as rx */
+	__u32 error;	/* errno, zero while alive */
+	__u32 limit;	/* exclusive per-direction sequence limit */
+	__u32 peer_rx, peer_next, missed;	/* UDP receiver report and outstanding probes */
 };
 
 /* One direction of a session; the hp key and cid are used by UDP only. */
@@ -32,20 +35,13 @@ struct kt_dir_keys {
 
 enum {
 	KT_A_UNSPEC,
-	KT_A_PAD,
-	KT_A_IFINDEX,		/* u32 */
-	KT_A_FD,		/* u32: a connected TCP or a bound UDP socket, both AF_INET */
+	KT_A_IFNAME,		/* NUL-terminated device name */
+	KT_A_FD,		/* u32: AF_INET socket for SESSION_NEW; eventfd for DEV_SET */
 	KT_A_TX,		/* struct kt_dir_keys */
 	KT_A_RX,		/* struct kt_dir_keys */
-	KT_A_REMOTE,		/* struct sockaddr_in: the UDP peer; zero for TCP */
+	KT_A_REMOTE,		/* u64: IPv4 << 16 | port, host order, UDP only */
 	KT_A_SESSION_ID,	/* u32 */
-	KT_A_TX_SESSION,	/* u32: from now on the device sends on this session */
-	KT_A_SESSION,		/* nested, one per session in DEV_GET */
-	KT_A_TX_PACKETS,	/* u64 */
-	KT_A_RX_PACKETS,
-	KT_A_RX_LOST,
-	KT_A_STATE,		/* u8 */
-	KT_A_ERROR,		/* u32, errno */
+	KT_A_SESSION,		/* struct kt_stats, one per session in DEV_GET */
 	__KT_A_MAX,
 };
 #define KT_A_MAX (__KT_A_MAX - 1)

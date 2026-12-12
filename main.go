@@ -6,6 +6,12 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "guard" {
+		if err := guard(false); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) == 3 {
 		switch os.Args[1] {
 		case "client":

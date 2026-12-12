@@ -11,7 +11,7 @@ int kt_key_init(struct kt_key *k, const struct kt_dir_keys *d)
 	if (err)
 		return err;
 	memcpy(k->iv, d->iv, sizeof(k->iv));
-	memcpy(k->cid, d->cid, sizeof(k->cid));
+	k->cid = get_unaligned((const u32 *)d->cid);
 	return aes_prepareenckey(&k->hp, d->hp, sizeof(d->hp));
 }
 
