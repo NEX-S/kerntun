@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -31,6 +32,8 @@ func readDomains() (map[string]bool, error) {
 		return nil, err
 	}
 	domains := make(map[string]bool, bytes.Count(data, []byte{'\n'}))
+	// Pack keys into blocks without keeping the rest of the file alive.
+	var keys strings.Builder
 	for line := range bytes.Lines(data) {
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 || line[0] == '#' {
@@ -41,7 +44,13 @@ func readDomains() (map[string]bool, error) {
 		if !ok || !found {
 			return nil, fmt.Errorf("%s: bad line %q", domainsFile, line)
 		}
-		domains[string(name)] = true
+		if keys.Cap()-keys.Len() < len(name) {
+			keys.Reset()
+			keys.Grow(32 << 10)
+		}
+		start := keys.Len()
+		keys.Write(name)
+		domains[keys.String()[start:]] = true
 	}
 	return domains, nil
 }
@@ -61,16 +70,20 @@ func (c *client) startDNS() (func(), error) {
 		pc.Close()
 		return nil, err
 	}
-	proxy := dnsProxy{domains, c.dialDNS}
+	proxy := dnsProxy{domains: domains, dial: c.dialDNS}
 	return proxy.serve(pc, l), nil
 }
 
 type dnsProxy struct {
 	domains map[string]bool
 	dial    func(context.Context, string, bool) (net.Conn, error)
+
+	mu     sync.Mutex
+	active map[net.Conn]bool // accepted TCP clients and in-flight upstreams
 }
 
-func (p dnsProxy) serve(pc *net.UDPConn, l *net.TCPListener) func() {
+func (p *dnsProxy) serve(pc *net.UDPConn, l *net.TCPListener) func() {
+	p.active = make(map[net.Conn]bool)
 	ctx, cancel := context.WithCancel(context.Background())
 	var workers sync.WaitGroup
 	// Separate limits keep idle TCP clients from starving UDP.
@@ -82,11 +95,40 @@ func (p dnsProxy) serve(pc *net.UDPConn, l *net.TCPListener) func() {
 		cancel()
 		pc.Close()
 		l.Close()
+		// Take ownership of open sockets. A concurrent dial may still finish.
+		p.mu.Lock()
+		active := p.active
+		p.active = nil
+		p.mu.Unlock()
+		for conn := range active {
+			conn.Close()
+		}
 		workers.Wait()
 	}
 }
 
-func (p dnsProxy) serveUDP(ctx context.Context, pc *net.UDPConn) {
+func (p *dnsProxy) track(conn net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.active == nil {
+		conn.Close()
+		return false
+	}
+	p.active[conn] = true
+	return true
+}
+
+func (p *dnsProxy) close(conn net.Conn) {
+	p.mu.Lock()
+	open := p.active != nil
+	delete(p.active, conn)
+	p.mu.Unlock()
+	if open {
+		conn.Close()
+	}
+}
+
+func (p *dnsProxy) serveUDP(ctx context.Context, pc *net.UDPConn) {
 	buf := make([]byte, 65535)
 	for ctx.Err() == nil {
 		n, from, err := pc.ReadFromUDPAddrPort(buf)
@@ -96,7 +138,7 @@ func (p dnsProxy) serveUDP(ctx context.Context, pc *net.UDPConn) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		if a := p.answer(ctx, "udp", buf[:n]); a != nil {
+		if a := p.answer(ctx, "udp", buf[:n], buf); a != nil {
 			if _, err := pc.WriteToUDPAddrPort(a, from); err != nil && ctx.Err() == nil {
 				log.Print(err)
 			}
@@ -104,7 +146,8 @@ func (p dnsProxy) serveUDP(ctx context.Context, pc *net.UDPConn) {
 	}
 }
 
-func (p dnsProxy) serveTCP(ctx context.Context, l *net.TCPListener) {
+func (p *dnsProxy) serveTCP(ctx context.Context, l *net.TCPListener) {
+	var q, a []byte
 	for ctx.Err() == nil {
 		conn, err := l.AcceptTCP()
 		if errors.Is(err, net.ErrClosed) {
@@ -113,65 +156,92 @@ func (p dnsProxy) serveTCP(ctx context.Context, l *net.TCPListener) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		finish := closeOnCancel(ctx, conn)
+		if !p.track(conn) {
+			return
+		}
 		for ctx.Err() == nil {
 			conn.SetDeadline(time.Now().Add(dnsTimeout))
-			q, err := readFramed(conn)
+			q, err = readFramed(conn, q)
 			if err != nil {
 				break
 			}
-			if a := p.answer(ctx, "tcp", q); a == nil || writeFramed(conn, a) != nil {
+			a = p.answer(ctx, "tcp", q, a)
+			if a == nil {
+				break
+			}
+			if _, err := conn.Write(a); err != nil {
 				break
 			}
 		}
-		finish()
+		p.close(conn)
 	}
 }
 
-// If cancellation already started closing the socket, wait for it to finish.
-func closeOnCancel(ctx context.Context, conn net.Conn) func() {
-	done := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		conn.Close()
-		close(done)
-	})
-	return func() {
-		if stop() {
-			conn.Close()
-		} else {
-			<-done
+func (p *dnsProxy) direct(n *dnsmessage.Name) bool {
+	// The parser owns a copy of the name, including the root dot.
+	name := n.Data[:n.Length-1]
+	for i, c := range name {
+		if 'A' <= c && c <= 'Z' {
+			name[i] = c + ('a' - 'A')
+		} else if c >= 0x80 {
+			name = bytes.ToLower(name)
+			break
 		}
 	}
+	for len(name) != 0 {
+		if p.domains[string(name)] {
+			return true
+		}
+		_, name, _ = bytes.Cut(name, []byte("."))
+	}
+	return false
 }
 
-func (p dnsProxy) answer(ctx context.Context, network string, q []byte) []byte {
+func (p *dnsProxy) answer(ctx context.Context, network string, q, buf []byte) []byte {
+	msg := q
+	if network == "tcp" {
+		msg = q[2:]
+	}
 	var parser dnsmessage.Parser
-	if _, err := parser.Start(q); err != nil {
+	if _, err := parser.Start(msg); err != nil {
 		return nil
 	}
 	question, err := parser.Question()
 	if err != nil {
 		return nil
 	}
-	name := strings.TrimSuffix(strings.ToLower(question.Name.String()), ".")
-	for name != "" && !p.domains[name] {
-		_, name, _ = strings.Cut(name, ".")
-	}
-	conn, err := p.dial(ctx, network, name != "")
+	a, err := p.forward(ctx, network, p.direct(&question.Name), q, buf)
 	if err == nil {
-		defer closeOnCancel(ctx, conn)()
-		var a []byte
-		if a, err = forward(conn, network, q); err == nil {
-			return a
-		}
+		return a
 	}
 	if ctx.Err() != nil {
 		return nil
 	}
 	log.Print(err)
-	q[2] |= 0x80         // QR
-	q[3] = q[3]&0xf0 | 2 // SERVFAIL
-	return q
+	msg[2] |= 0x80           // QR
+	msg[3] = msg[3]&0xf0 | 2 // SERVFAIL
+	// Keep TCP buffers distinct even after a partial upstream read.
+	return append(buf[:0], q...)
+}
+
+func (p *dnsProxy) forward(ctx context.Context, network string, direct bool, q, buf []byte) ([]byte, error) {
+	conn, err := p.dial(ctx, network, direct)
+	if err != nil {
+		return nil, err
+	}
+	if !p.track(conn) {
+		return nil, net.ErrClosed
+	}
+	defer p.close(conn)
+	conn.SetDeadline(time.Now().Add(dnsTimeout))
+	if _, err := conn.Write(q); err != nil {
+		return nil, err
+	}
+	if network == "tcp" {
+		return readFramed(conn, buf)
+	}
+	n, err := conn.Read(buf)
+	return buf[:n], err
 }
 
 func bindTunnel(_, _ string, c syscall.RawConn) error {
@@ -184,43 +254,28 @@ func bindTunnel(_, _ string, c syscall.RawConn) error {
 
 func (c *client) dialDNS(ctx context.Context, network string, direct bool) (net.Conn, error) {
 	d := net.Dialer{Timeout: dnsTimeout}
+	dial := func(ip netip.Addr) (net.Conn, error) {
+		addr := netip.AddrPortFrom(ip, 53)
+		if network == "tcp" {
+			return d.DialTCP(ctx, "tcp4", netip.AddrPort{}, addr)
+		}
+		return d.DialUDP(ctx, "udp4", netip.AddrPort{}, addr)
+	}
 	if direct {
-		return inPhysical(c, func() (net.Conn, error) {
-			return d.DialContext(ctx, network+"4", netip.AddrPortFrom(c.cfg.CNDNS, 53).String())
-		})
+		return inPhysical(c, func() (net.Conn, error) { return dial(c.cfg.CNDNS) })
 	}
 	d.Control = bindTunnel
-	return d.DialContext(ctx, network+"4", netip.AddrPortFrom(c.cfg.DNS, 53).String())
+	return dial(c.cfg.DNS)
 }
 
-func readFramed(r io.Reader) ([]byte, error) {
-	var n uint16
-	if err := binary.Read(r, binary.BigEndian, &n); err != nil {
-		return nil, err
+// Keep the length prefix so both hops can write the frame unchanged.
+func readFramed(r io.Reader, buf []byte) ([]byte, error) {
+	header := slices.Grow(buf[:0], 2)[:2]
+	if _, err := io.ReadFull(r, header); err != nil {
+		return header, err
 	}
-	m := make([]byte, n)
-	_, err := io.ReadFull(r, m)
-	return m, err
-}
-
-func writeFramed(w io.Writer, m []byte) error {
-	frame := net.Buffers{binary.BigEndian.AppendUint16(nil, uint16(len(m))), m}
-	_, err := frame.WriteTo(w)
-	return err
-}
-
-func forward(c net.Conn, network string, q []byte) ([]byte, error) {
-	c.SetDeadline(time.Now().Add(dnsTimeout))
-	if network == "tcp" {
-		if err := writeFramed(c, q); err != nil {
-			return nil, err
-		}
-		return readFramed(c)
-	}
-	if _, err := c.Write(q); err != nil {
-		return nil, err
-	}
-	// The UDP worker owns the full datagram buffer until the reply is sent.
-	n, err := c.Read(q[:cap(q)])
-	return q[:n], err
+	n := int(binary.BigEndian.Uint16(header))
+	frame := slices.Grow(header, n)[:2+n]
+	_, err := io.ReadFull(r, frame[2:])
+	return frame, err
 }

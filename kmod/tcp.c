@@ -53,7 +53,7 @@ static void kt_tcp_flush(struct kt_session *s)
 			return;
 		}
 		__skb_unlink(skb, &s->tx_queue);
-		kfree_skb(skb);
+		consume_skb(skb);
 	}
 	if (netif_queue_stopped(kt->dev)) {
 		guard(spinlock_bh)(&kt->tx_lock);
@@ -64,16 +64,18 @@ static void kt_tcp_flush(struct kt_session *s)
 
 /* Queues skb's contents as one sealed record. The record number is taken here,
    so queue order and record numbers always agree. Consumes skb. Caller holds slock. */
-static void kt_tcp_seal(struct kt_session *s, struct sk_buff *skb)
+static int kt_tcp_seal(struct kt_session *s, struct sk_buff *skb)
 {
 	unsigned int len = skb->len;
 	u8 *hdr;
-	u64 seq = atomic64_fetch_inc_relaxed(&s->tx_seq);
+	u64 seq = atomic64_read(&s->tx_seq);
+	int err;
 
 	if (seq >= KT_TCP_LIMIT) {
 		kfree_skb(skb);
-		return;
+		return -ENOSPC;
 	}
+	atomic64_set(&s->tx_seq, seq + 1);
 	*(u8 *)skb_put(skb, 1) = KT_APPDATA;
 	skb_put(skb, KT_TAG);
 	hdr = skb_push(skb, KT_REC_HDR);
@@ -81,18 +83,24 @@ static void kt_tcp_seal(struct kt_session *s, struct sk_buff *skb)
 	hdr[1] = 3;
 	hdr[2] = 3;
 	put_unaligned_be16(len + 1 + KT_TAG, hdr + 3);
-	kt_seal(&s->tx, seq, hdr + KT_REC_HDR, len + 1, hdr, KT_REC_HDR);
+	err = kt_seal(s, seq, skb, KT_REC_HDR);
+	if (err) {
+		/* TCP cannot skip a record number. */
+		kt_session_dead(s, -err);
+		kfree_skb(skb);
+		return err;
+	}
 	__skb_queue_tail(&s->tx_queue, skb);
 	s->tx_seal_at = jiffies;
+	return 0;
 }
 
-static void kt_tcp_seal_tail(struct kt_session *s)
+static int kt_tcp_seal_tail(struct kt_session *s)
 {
 	struct sk_buff *skb = s->tx_tail;
 
 	s->tx_tail = NULL;
-	if (skb)
-		kt_tcp_seal(s, skb);
+	return skb ? kt_tcp_seal(s, skb) : 0;
 }
 
 /* Select the return path even on a download with no inner uplink. TCP
@@ -114,20 +122,6 @@ int kt_tcp_activate(struct kt_session *s)
 	return kt_exhausted(s) ? -ENOTCONN : 0;
 }
 
-/* Starts a coalescing buffer. False on allocation failure: send uncoalesced. */
-static bool kt_tcp_tail(struct kt_session *s)
-{
-	struct sk_buff *tail;
-
-	tail = alloc_skb(KT_REC_HDR + KT_COALESCE_MAX + KT_TAILROOM, GFP_ATOMIC);
-	if (!tail)
-		return false;
-	skb_reserve(tail, KT_REC_HDR);
-	s->tx_tail = tail;
-	mod_timer(&s->tx_timer, jiffies + KT_COALESCE);
-	return true;
-}
-
 /* Seals the coalescing buffer after KT_COALESCE so bursts do not linger. */
 static void kt_tcp_timeout(struct timer_list *t)
 {
@@ -141,79 +135,128 @@ static void kt_tcp_timeout(struct timer_list *t)
 	spin_unlock(&sk->sk_lock.slock);
 }
 
+/* Consumes skb under the socket lock. An open tail always has room for one MTU. */
+static int kt_tcp_queue(struct kt_session *s, struct sk_buff *skb)
+{
+	struct sk_buff *tail = s->tx_tail;
+	int err;
+
+	/* An earlier segment of the same GSO packet may have used the last record. */
+	if (unlikely(kt_exhausted(s))) {
+		err = -ENOTCONN;
+		goto drop;
+	}
+	if (!tail && time_before(jiffies, s->tx_seal_at + KT_COALESCE)) {
+		tail = alloc_skb(KT_REC_HDR + KT_COALESCE_MAX + KT_TAILROOM, GFP_ATOMIC);
+		if (tail)
+			skb_reserve(tail, KT_REC_HDR);
+	}
+	if (!tail) {
+		/* Sparse traffic, or no memory for a tail: send immediately. */
+		err = kt_writable(skb);
+		if (err)
+			goto drop;
+		return kt_tcp_seal(s, skb);
+	}
+
+	err = skb_copy_bits(skb, 0, skb_tail_pointer(tail), skb->len);
+	if (err) {
+		if (!s->tx_tail)
+			kfree_skb(tail);
+		goto drop;
+	}
+	skb_put(tail, skb->len);
+	consume_skb(skb);
+	if (!s->tx_tail) {
+		s->tx_tail = tail;
+		mod_timer(&s->tx_timer, jiffies + KT_COALESCE);
+	}
+	if (tail->len + KT_MTU > KT_COALESCE_MAX)
+		return kt_tcp_seal_tail(s);
+	return 0;
+drop:
+	kfree_skb(skb);
+	return err;
+}
+
 int kt_tcp_xmit(struct kt_session *s, struct sk_buff *skb)
 {
 	struct sock *sk = s->sock->sk;
 	unsigned int len = skb->len;
+	int err;
 
 	spin_lock_nested(&sk->sk_lock.slock, KT_SLOCK_NESTING);
-	/* a tail that cannot hold this packet is sealed first */
-	if (s->tx_tail && s->tx_tail->len + len > KT_COALESCE_MAX)
-		kt_tcp_seal_tail(s);
-	/* Sparse traffic, 2 ms after the last record: one packet per record, out at
-	 * once. A burst is coalesced into a tail that the timer seals. */
-	if (!s->tx_tail && time_after_eq(jiffies, s->tx_seal_at + KT_COALESCE))
-		kt_tcp_seal(s, skb);
-	else if (s->tx_tail || kt_tcp_tail(s)) {
-		skb_put_data(s->tx_tail, skb->data, len);
-		kfree_skb(skb);
-	} else {
-		kt_tcp_seal(s, skb); /* no memory for a tail: no coalescing either */
-	}
-	/* a full tail does not wait for the timer */
-	if (s->tx_tail && s->tx_tail->len + KT_MTU > KT_COALESCE_MAX)
-		kt_tcp_seal_tail(s);
+	err = kt_tcp_queue(s, skb);
 	if (!sock_owned_by_user(sk))
 		kt_tcp_flush(s);
+	if (!err)
+		err = -READ_ONCE(s->error);
 	spin_unlock(&sk->sk_lock.slock);
-	dev_dstats_tx_add(s->kt->dev, len);
-	/* a failed seal means the session hit the record-number limit */
-	return kt_exhausted(s) ? -ENOSPC : 0;
+	if (!err)
+		dev_dstats_tx_add(s->kt->dev, len);
+	return err;
 }
 
 static int kt_tcp_parse(struct strparser *strp, struct sk_buff *skb)
 {
 	struct strp_msg *rxm = strp_msg(skb);
-	u8 hdr[KT_REC_HDR];
+	u8 buf[KT_REC_HDR];
+	const u8 *hdr;
 	unsigned int len;
 
 	if (skb->len < rxm->offset + KT_REC_HDR)
 		return 0;
-	skb_copy_bits(skb, rxm->offset, hdr, KT_REC_HDR);
-	len = get_unaligned_be16(hdr + 3);
-	if (hdr[0] != KT_APPDATA || hdr[1] != 3 || hdr[2] != 3 || len <= KT_TAG || len > KT_REC_MAX) {
-		kt_tcp_fail(container_of(strp, struct kt_session, strp));
-		return -EBADMSG;
+	hdr = skb_header_pointer(skb, rxm->offset, KT_REC_HDR, buf);
+	if (hdr && hdr[0] == KT_APPDATA && hdr[1] == 3 && hdr[2] == 3) {
+		len = get_unaligned_be16(hdr + 3);
+		if (len > KT_TAG && len <= KT_REC_MAX)
+			return KT_REC_HDR + len;
 	}
-	return KT_REC_HDR + len;
+	kt_tcp_fail(container_of(strp, struct kt_session, strp));
+	return -EBADMSG;
+}
+
+static struct sk_buff *kt_tcp_open(struct kt_session *s, struct sk_buff *skb)
+{
+	struct strp_msg *rxm = strp_msg(skb);
+	unsigned int len = rxm->full_len - KT_REC_HDR;
+	struct sk_buff *in;
+
+	if (s->rx_next >= KT_TCP_LIMIT)
+		return NULL;
+	in = netdev_alloc_skb_ip_align(s->kt->dev, len);
+	if (!in)
+		return NULL;
+	skb_put(in, len);
+	skb_push(in, KT_REC_HDR);
+	if (skb_copy_bits(skb, rxm->offset, in->data, in->len) ||
+	    kt_open(s, s->rx_next, in, KT_REC_HDR))
+		goto fail;
+
+	/* inner plaintext: concatenated IPv4 packets | 0x17 | zero padding */
+	__skb_pull(in, KT_REC_HDR);
+	len -= KT_TAG;
+	while (len && !in->data[len - 1])
+		len--;
+	if (!len || in->data[len - 1] != KT_APPDATA)
+		goto fail;
+	skb_trim(in, len - 1);
+	WRITE_ONCE(s->rx_next, s->rx_next + 1);
+	return in;
+fail:
+	kfree_skb(in);
+	return NULL;
 }
 
 static void kt_tcp_rcv(struct strparser *strp, struct sk_buff *skb)
 {
 	struct kt_session *s = container_of(strp, struct kt_session, strp);
-	struct strp_msg *rxm = strp_msg(skb);
-	unsigned int len = rxm->full_len - KT_REC_HDR;
-	struct sk_buff *in;
-	u8 hdr[KT_REC_HDR];
+	struct sk_buff *in = kt_tcp_open(s, skb);
+	unsigned int offset = 0;
 
-	in = netdev_alloc_skb_ip_align(s->kt->dev, len);
-	if (in) {
-		skb_copy_bits(skb, rxm->offset, hdr, KT_REC_HDR);
-		skb_copy_bits(skb, rxm->offset + KT_REC_HDR, skb_put(in, len), len);
-	}
 	consume_skb(skb);
-	if (!in || s->rx_next >= KT_TCP_LIMIT ||
-	    kt_open(&s->rx, s->rx_next, in->data, len - KT_TAG, hdr, KT_REC_HDR))
+	if (!in)
 		goto fail;
-
-	/* inner plaintext: concatenated IPv4 packets | 0x17 | zero padding */
-	skb_trim(in, len - KT_TAG);
-	while (in->len && !in->data[in->len - 1])
-		skb_trim(in, in->len - 1);
-	if (!in->len || in->data[in->len - 1] != KT_APPDATA)
-		goto fail;
-	skb_trim(in, in->len - 1);
-	WRITE_ONCE(s->rx_next, s->rx_next + 1);
 	if (!in->len) {
 		if (!s->kt->death_event)
 			goto fail;
@@ -221,15 +264,19 @@ static void kt_tcp_rcv(struct strparser *strp, struct sk_buff *skb)
 		consume_skb(in);
 		return;
 	}
-	/* each IPv4 packet carries its own length; the last one is delivered in place */
-	for (;;) {
+	/* Deliver a single packet in place. In a batch, retaining the record
+	 * for the last packet charges its entire allocation to the receive queue.
+	 */
+	while (offset < in->len) {
+		const u8 *data = in->data + offset;
+		unsigned int remaining = in->len - offset;
 		struct sk_buff *pkt;
 		unsigned int plen;
 
-		if (in->len < sizeof(struct iphdr))
+		if (remaining < sizeof(struct iphdr))
 			goto fail;
-		plen = get_unaligned_be16(in->data + 2);
-		if (plen < sizeof(struct iphdr) || plen > in->len)
+		plen = get_unaligned_be16(data + 2);
+		if (plen < sizeof(struct iphdr) || plen > remaining)
 			goto fail;
 		if (plen == in->len) {
 			kt_recv(s, in);
@@ -238,10 +285,12 @@ static void kt_tcp_rcv(struct strparser *strp, struct sk_buff *skb)
 		pkt = netdev_alloc_skb_ip_align(s->kt->dev, plen);
 		if (!pkt)
 			goto fail;
-		skb_put_data(pkt, in->data, plen);
-		__skb_pull(in, plen);
+		skb_put_data(pkt, data, plen);
+		offset += plen;
 		kt_recv(s, pkt);
 	}
+	consume_skb(in);
+	return;
 fail:
 	kfree_skb(in);
 	kt_tcp_fail(s);

@@ -139,28 +139,7 @@ func setupBypass(cfg *ClientConfig, exists bool) error {
 	if err != nil {
 		return err
 	}
-	direct := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", cfg.Server.String() + "/32"}
-	for line := range strings.Lines(string(china)) {
-		if p := strings.TrimSpace(line); p != "" && p[0] != '#' {
-			direct = append(direct, p)
-		}
-	}
-	nft := fmt.Sprintf(`add table inet kerntun
-delete table inet kerntun
-table inet kerntun {
-  set direct4 { type ipv4_addr; flags interval; auto-merge; elements = { %s } }
-  chain input { type filter hook input priority 0;
-    iifname "kv1" drop
-  }
-  chain forward { type filter hook forward priority 0; policy drop;
-    iifname "kv1" ip saddr 10.98.0.2 ip daddr @direct4 accept
-    oifname "kv1" ct state established,related accept
-  }
-  chain postrouting { type nat hook postrouting priority srcnat;
-    iifname "kv1" masquerade
-  }
-}
-`, strings.Join(direct, ", "))
+	nft, routes := bypassRules(cfg.Server, china)
 	if err := run(nft, "ip netns exec physical nft -f -"); err != nil {
 		return err
 	}
@@ -175,13 +154,58 @@ table inet kerntun {
 	if err := run("addr replace 10.98.0.1/30 dev kv1\nlink set kv1 up\n", "ip -n physical -batch -"); err != nil {
 		return err
 	}
-	var routes strings.Builder
-	routes.Grow(70 * len(direct))
+	return run(routes, "ip -batch -")
+}
+
+func bypassRules(server netip.Addr, china []byte) (string, string) {
+	const head = `add table inet kerntun
+delete table inet kerntun
+table inet kerntun {
+  set direct4 { type ipv4_addr; flags interval; auto-merge; elements = { `
+	const tail = ` } }
+  chain input { type filter hook input priority 0;
+    iifname "kv1" drop
+  }
+  chain forward { type filter hook forward priority 0; policy drop;
+    iifname "kv1" ip saddr 10.98.0.2 ip daddr @direct4 accept
+    oifname "kv1" ct state established,related accept
+  }
+  chain postrouting { type nat hook postrouting priority srcnat;
+    iifname "kv1" masquerade
+  }
+}
+`
+	const replace = "route replace "
+	const via = " via 10.98.0.1 dev kv0 proto 98 metric 4294967295\n"
+
+	// Allow for a separator and one route per line, plus the fixed rules.
+	var nft, routes strings.Builder
+	lines := bytes.Count(china, []byte{'\n'})
+	nft.Grow(len(china) + lines + 1024)
+	routes.Grow(len(china) + lines*(len(replace)+len(via)) + 512)
+	nft.WriteString(head)
 	routes.WriteString("addr replace 10.98.0.2/30 dev kv0\nlink set kv0 up\nroute flush dev kv0 proto 98\n")
-	for _, p := range direct {
-		routes.WriteString("route replace " + p + " via 10.98.0.1 dev kv0 proto 98 metric 4294967295\n")
+
+	add := func(prefix string) {
+		if nft.Len() > len(head) {
+			nft.WriteString(", ")
+		}
+		nft.WriteString(prefix)
+		routes.WriteString(replace)
+		routes.WriteString(prefix)
+		routes.WriteString(via)
 	}
-	return run(routes.String(), "ip -batch -")
+	add("10.0.0.0/8")
+	add("172.16.0.0/12")
+	add("192.168.0.0/16")
+	add(server.String() + "/32")
+	for line := range bytes.Lines(china) {
+		if p := bytes.TrimSpace(line); len(p) != 0 && p[0] != '#' {
+			add(string(p))
+		}
+	}
+	nft.WriteString(tail)
+	return nft.String(), routes.String()
 }
 
 // Sockets stay in physical after the calling thread returns to its own namespace.

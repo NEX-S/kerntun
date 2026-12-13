@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"testing"
@@ -10,7 +12,20 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-func TestStopDNS(t *testing.T) {
+func TestDNSDirect(t *testing.T) {
+	p := dnsProxy{domains: map[string]bool{"cn.test": true}}
+	for name, want := range map[string]bool{
+		"cn.test.": true, "a.b.CN.Test.": true,
+		"notcn.test.": false, "cn.test.net.": false, ".": false,
+	} {
+		n := dnsmessage.MustNewName(name)
+		if p.direct(&n) != want {
+			t.Errorf("direct(%q) should be %t", name, want)
+		}
+	}
+}
+
+func TestDNSForwardAndStop(t *testing.T) {
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -23,15 +38,28 @@ func TestStopDNS(t *testing.T) {
 	tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	must(err)
 	defer tcp.Close()
-	upstream, resolver := net.Pipe()
-	defer resolver.Close()
+	next := make(chan net.Conn, 1)
+	dialing := make(chan struct{})
+	late, peer := net.Pipe()
+	defer peer.Close()
 	p := dnsProxy{
 		domains: map[string]bool{"cn.test": true},
-		dial: func(_ context.Context, network string, direct bool) (net.Conn, error) {
-			if !direct || network != "tcp" {
-				t.Errorf("expected direct TCP, got %s direct=%t", network, direct)
+		dial: func(ctx context.Context, network string, direct bool) (net.Conn, error) {
+			if !direct {
+				t.Errorf("expected direct %s", network)
 			}
-			return upstream, nil
+			if network == "udp" {
+				close(dialing)
+				<-ctx.Done()
+				return late, nil
+			}
+			select {
+			case upstream := <-next:
+				return upstream, nil
+			default:
+				t.Error("unexpected extra DNS dial")
+				return nil, net.ErrClosed
+			}
 		},
 	}
 	stop := p.serve(udp, tcp)
@@ -41,20 +69,73 @@ func TestStopDNS(t *testing.T) {
 	defer client.Close()
 	deadline := time.Now().Add(2 * time.Second)
 	must(client.SetDeadline(deadline))
-	must(resolver.SetDeadline(deadline))
 	q := dnsmessage.Message{Questions: []dnsmessage.Question{{
 		Name: dnsmessage.MustNewName("a.CN.test."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,
 	}}}
 	wire, err := q.Pack()
 	must(err)
-	must(writeFramed(client, wire))
-	_, err = readFramed(resolver)
-	must(err)
+	frame := append(binary.BigEndian.AppendUint16(nil, uint16(len(wire))), wire...)
+	query := func() net.Conn {
+		t.Helper()
+		upstream, resolver := net.Pipe()
+		t.Cleanup(func() { resolver.Close() })
+		must(resolver.SetDeadline(deadline))
+		next <- upstream
+		_, err := client.Write(frame)
+		must(err)
+		got := make([]byte, len(frame))
+		_, err = io.ReadFull(resolver, got)
+		must(err)
+		if !bytes.Equal(got, frame) {
+			t.Fatal("DNS query changed in transit")
+		}
+		return resolver
+	}
 
-	// Stop while the direct resolver still owes us a response.
+	exchange := func(reply, want []byte) {
+		t.Helper()
+		resolver := query()
+		_, err := resolver.Write(reply)
+		must(err)
+		resolver.Close()
+		got := make([]byte, len(want))
+		_, err = io.ReadFull(client, got)
+		must(err)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("unexpected forwarded reply (%d bytes)", len(got))
+		}
+	}
+
+	// The worker must keep query and reply buffers separate across requests.
+	reply := bytes.Clone(frame)
+	reply[4] |= 0x80
+	servfail := bytes.Clone(reply)
+	servfail[5] = 2
+	partial := []byte{0, 42, 1, 2, 3, 4}
+	exchange(partial, servfail)
+	exchange(partial, servfail)
+	large := append(bytes.Clone(reply), bytes.Repeat([]byte{0x5a}, 65537-len(reply))...)
+	binary.BigEndian.PutUint16(large, 65535)
+	exchange(large, large)
+	exchange(reply, reply)
+
+	// Stop with one direct TCP query in flight and a UDP dial completing late.
+	resolver := query()
+	datagram, err := net.Dial("udp4", udp.LocalAddr().String())
+	must(err)
+	defer datagram.Close()
+	_, err = datagram.Write(wire)
+	must(err)
+	select {
+	case <-dialing:
+	case <-time.After(time.Until(deadline)):
+		t.Fatal("UDP dial not started")
+	}
 	stop()
-	if err := resolver.SetReadDeadline(time.Now()); err != io.ErrClosedPipe {
-		t.Errorf("direct upstream still open when stop returned: %v", err)
+	for _, conn := range []net.Conn{resolver, peer} {
+		if err := conn.SetReadDeadline(time.Now()); err != io.ErrClosedPipe {
+			t.Errorf("direct upstream still open when stop returned: %v", err)
+		}
 	}
 	if _, err := client.Read(make([]byte, 1)); err != io.EOF {
 		t.Errorf("TCP client not closed on stop: %v", err)

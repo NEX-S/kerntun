@@ -48,6 +48,15 @@ void kt_session_dead(struct kt_session *s, int err)
 		eventfd_signal(s->kt->death_event);
 }
 
+void kt_session_free(struct kt_session *s)
+{
+	if (s->sock)
+		sockfd_put(s->sock);
+	crypto_free_sync_aead(s->tx.aead);
+	crypto_free_sync_aead(s->rx.aead);
+	kfree_sensitive(s);
+}
+
 void kt_session_del(struct kt_session *s)
 {
 	list_del(&s->node);
@@ -56,8 +65,7 @@ void kt_session_del(struct kt_session *s)
 		kt_udp_detach(s);
 	else
 		kt_tcp_detach(s);
-	sockfd_put(s->sock);
-	kfree_sensitive(s);
+	kt_session_free(s);
 }
 
 /* Hands a decrypted inner packet to the device. Consumes skb. */
@@ -109,19 +117,14 @@ static netdev_tx_t kt_xmit(struct sk_buff *skb, struct net_device *dev)
 	}
 
 	skb_list_walk_safe(skb, skb, next) {
-		int err;
-
 		skb_mark_not_on_list(skb);
-		err = skb->len > KT_MTU ? -EMSGSIZE : skb_linearize(skb);
-		if (!err)
-			err = skb_ensure_writable_head_tail(skb, dev);
-		if (!err && skb->ip_summed == CHECKSUM_PARTIAL)
-			err = skb_checksum_help(skb);
-		if (err)
+		if (skb->len > KT_MTU ||
+		    (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb))) {
 			kfree_skb(skb);
-		else
-			err = s->udp ? kt_udp_xmit(s, skb) : kt_tcp_xmit(s, skb);
-		if (err)
+			dev_dstats_tx_dropped(dev);
+			continue;
+		}
+		if (s->udp ? kt_udp_xmit(s, skb) : kt_tcp_xmit(s, skb))
 			dev_dstats_tx_dropped(dev);
 	}
 	return NETDEV_TX_OK;

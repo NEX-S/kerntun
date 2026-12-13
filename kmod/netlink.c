@@ -58,9 +58,11 @@ static int kt_nl_session_new(struct sk_buff *skb, struct genl_info *info)
 		return -EINVAL;
 
 	/* nothing may fail once the session is added, so the reply is allocated first */
-	reply = genlmsg_new(nla_total_size(sizeof(u32)), GFP_KERNEL);
 	s = kzalloc_obj(*s, GFP_KERNEL);
-	if (!reply || !s) {
+	if (!s)
+		return -ENOMEM;
+	reply = genlmsg_new(nla_total_size(sizeof(u32)), GFP_KERNEL);
+	if (!reply) {
 		err = -ENOMEM;
 		goto fail;
 	}
@@ -72,7 +74,7 @@ static int kt_nl_session_new(struct sk_buff *skb, struct genl_info *info)
 		goto fail;
 	if (s->sock->sk->sk_family != AF_INET) {
 		err = -EAFNOSUPPORT;
-		goto put;
+		goto fail;
 	}
 	s->kt = kt;
 	s->id = kt->last_id + 1;
@@ -80,7 +82,7 @@ static int kt_nl_session_new(struct sk_buff *skb, struct genl_info *info)
 	if (s->udp) {
 		if (GENL_REQ_ATTR_CHECK(info, KT_A_REMOTE)) {
 			err = -EINVAL;
-			goto put;
+			goto fail;
 		}
 		atomic64_set(&s->remote, nla_get_u64(a[KT_A_REMOTE]));
 		err = kt_udp_attach(s);
@@ -88,7 +90,7 @@ static int kt_nl_session_new(struct sk_buff *skb, struct genl_info *info)
 		err = kt_tcp_attach(s);
 	}
 	if (err)
-		goto put;
+		goto fail;
 
 	WRITE_ONCE(kt->last_id, s->id);
 	list_add_tail(&s->node, &kt->sessions);
@@ -96,11 +98,9 @@ static int kt_nl_session_new(struct sk_buff *skb, struct genl_info *info)
 	nla_put_u32(reply, KT_A_SESSION_ID, s->id);
 	genlmsg_end(reply, hdr);
 	return genlmsg_reply(reply, info);
-put:
-	sockfd_put(s->sock);
 fail:
 	kfree_skb(reply);
-	kfree_sensitive(s);
+	kt_session_free(s);
 	return err;
 }
 

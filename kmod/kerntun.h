@@ -2,7 +2,8 @@
 #ifndef _KERNTUN_H
 #define _KERNTUN_H
 
-#include <crypto/aes-gcm.h>
+#include <crypto/aead.h>
+#include <crypto/aes.h>
 #include <linux/eventfd.h>
 #include <linux/netdevice.h>
 #include <net/dst_cache.h>
@@ -23,7 +24,7 @@
 #define KT_TAILROOM	(1 + KT_TAG)
 
 struct kt_key {
-	struct aes_gcm_key aead;
+	struct crypto_sync_aead *aead;
 	struct aes_enckey hp;
 	u8 iv[12];
 	u32 cid;
@@ -93,8 +94,15 @@ static inline bool kt_exhausted(const struct kt_session *s)
 	return READ_ONCE(s->error) || atomic64_read(&s->tx_seq) >= kt_limit(s);
 }
 
+/* Only packets sealed in place need a private linear buffer. */
+static inline int kt_writable(struct sk_buff *skb)
+{
+	return skb_linearize(skb) ?: skb_ensure_writable_head_tail(skb, skb->dev);
+}
+
 /* main.c */
 bool kt_dev_is_kt(const struct net_device *dev);
+void kt_session_free(struct kt_session *s);
 void kt_session_del(struct kt_session *s);
 int kt_select(struct kt_session *s, bool rollback);
 void kt_session_dead(struct kt_session *s, int err);
@@ -102,8 +110,8 @@ void kt_recv(struct kt_session *s, struct sk_buff *skb);
 
 /* crypto.c */
 int kt_key_init(struct kt_key *k, const struct kt_dir_keys *d);
-void kt_seal(const struct kt_key *k, u64 seq, u8 *data, size_t len, const u8 *aad, size_t aad_len);
-int kt_open(const struct kt_key *k, u64 seq, u8 *data, size_t len, const u8 *aad, size_t aad_len);
+int kt_seal(const struct kt_session *s, u64 seq, struct sk_buff *skb, unsigned int hdr_len);
+int kt_open(const struct kt_session *s, u64 seq, struct sk_buff *skb, unsigned int hdr_len);
 
 /* udp.c */
 int kt_udp_attach(struct kt_session *s);

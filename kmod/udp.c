@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0
-#include <crypto/aes.h>
 #include <linux/hashtable.h>
 #include <linux/unaligned.h>
 #include <net/udp.h>
@@ -82,9 +81,7 @@ static int kt_udp_rcv(struct sock *sk, struct sk_buff *skb)
 	hdr = skb->data;
 	kt_hp(&s->rx, hdr);
 	pn = get_unaligned_be32(hdr + 5);
-	if (pn >= KT_UDP_LIMIT ||
-	    kt_open(&s->rx, pn, hdr + KT_HDR_LEN, skb->len - KT_HDR_LEN - KT_TAG, hdr, KT_HDR_LEN) ||
-	    !kt_replay_accept(s, pn))
+	if (pn >= KT_UDP_LIMIT || kt_open(s, pn, skb, KT_HDR_LEN) || !kt_replay_accept(s, pn))
 		goto drop;
 
 	if (s->kt->death_event)
@@ -132,48 +129,68 @@ static int kt_udp_send(struct kt_session *s, struct sk_buff *skb)
 {
 	struct sock *sk = s->sock->sk;
 	u64 remote = atomic64_read(&s->remote);
-	struct flowi4 fl = {
-		.saddr = inet_sk(sk)->inet_saddr,
-		.daddr = htonl(remote >> 16),
-		.fl4_sport = inet_sk(sk)->inet_sport,
-		.fl4_dport = htons(remote),
-		.flowi4_proto = IPPROTO_UDP,
-		.flowi4_oif = sk->sk_bound_dev_if,
-		.flowi4_mark = READ_ONCE(sk->sk_mark),
-	};
-	unsigned int len = skb->len;
+	__be32 saddr, daddr = htonl(remote >> 16);
+	__be16 sport = inet_sk(sk)->inet_sport, dport = htons(remote);
+	u64 pn = atomic64_fetch_inc_relaxed(&s->tx_seq);
 	struct rtable *rt;
 	u8 *hdr;
-	u64 pn = atomic64_fetch_inc_relaxed(&s->tx_seq);
+	int err;
 
 	if (pn >= KT_UDP_LIMIT) {
-		kfree_skb(skb);
-		return -ENOSPC;
+		err = -ENOSPC;
+		goto drop;
 	}
 	skb_put(skb, KT_TAG);
 	hdr = skb_push(skb, KT_HDR_LEN);
 	hdr[0] = KT_SHORT_HDR;
 	put_unaligned(s->tx.cid, (u32 *)(hdr + 1));
 	put_unaligned_be32(pn, hdr + 5);
-	kt_seal(&s->tx, pn, hdr + KT_HDR_LEN, len, hdr, KT_HDR_LEN);
+	err = kt_seal(s, pn, skb, KT_HDR_LEN);
+	if (err)
+		goto drop;
 	kt_hp(&s->tx, hdr);
 
-	rt = dst_cache_get_ip4(&s->dst_cache, &fl.saddr);
+	rt = dst_cache_get_ip4(&s->dst_cache, &saddr);
 	if (!rt) {
+		struct flowi4 fl = {
+			.saddr = inet_sk(sk)->inet_saddr,
+			.daddr = daddr,
+			.fl4_sport = sport,
+			.fl4_dport = dport,
+			.flowi4_proto = IPPROTO_UDP,
+			.flowi4_oif = sk->sk_bound_dev_if,
+			.flowi4_mark = READ_ONCE(sk->sk_mark),
+		};
+
 		rt = ip_route_output_flow(sock_net(sk), &fl, sk);
 		if (IS_ERR(rt)) {
-			kfree_skb(skb);
-			return PTR_ERR(rt);
+			err = PTR_ERR(rt);
+			goto drop;
 		}
-		dst_cache_set_ip4(&s->dst_cache, &rt->dst, fl.saddr);
+		saddr = fl.saddr;
+		dst_cache_set_ip4(&s->dst_cache, &rt->dst, saddr);
 	}
-	udp_tunnel_xmit_skb(rt, sk, skb, fl.saddr, fl.daddr, 0, ip4_dst_hoplimit(&rt->dst),
-			    htons(IP_DF), fl.fl4_sport, fl.fl4_dport, true, false, 0);
+	udp_tunnel_xmit_skb(rt, sk, skb, saddr, daddr, 0, ip4_dst_hoplimit(&rt->dst),
+			    htons(IP_DF), sport, dport, true, false, 0);
 	return 0;
+drop:
+	kfree_skb(skb);
+	return err;
 }
 
 int kt_udp_xmit(struct kt_session *s, struct sk_buff *skb)
 {
+	int err = kt_writable(skb);
+
+	if (err) {
+		kfree_skb(skb);
+		return err;
+	}
+	/* No inner offload after encryption. iptunnel_xmit counts from the
+	 * inner offset to the end, so exclude the tag as well as the header.
+	 */
+	skb->encapsulation = 0;
+	skb_set_inner_network_header(skb, KT_TAG);
 	*(u8 *)skb_push(skb, 1) = KT_DATAGRAM;
 	return kt_udp_send(s, skb);
 }

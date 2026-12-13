@@ -167,7 +167,10 @@ check "1. client is up over UDP" 'wait_for 20 "grep -q \"connected over udp\" \"
 check "1. resolvectl pointed kt0 at the tunnel resolver" 'grep -qx "dns kt0 10.99.0.1" "$T/resolvectl.log"'
 ns isp tcpdump -ni to-srv -c2 icmp -w "$T/icmp.pcap" 2>/dev/null &
 sleep 0.5
-check "1. ping 8.8.8.8" 'ping -c2 -W2 8.8.8.8'
+tx_before=$(< /sys/class/net/kt0/statistics/tx_bytes)
+check "1. ping 8.8.8.8" 'ping -c2 -s56 -W2 8.8.8.8'
+check "1. UDP TX counts only the two inner IPv4 packets" \
+	'(( $(< /sys/class/net/kt0/statistics/tx_bytes) - tx_before == 2 * (20 + 8 + 56) ))'
 sleep 1
 check "1. target sees the server WAN address (icmp)" 'tcpdump -nr "$T/icmp.pcap" "src 203.0.113.1 and dst 8.8.8.8" | grep -q .'
 check "1. target sees the server WAN address (tcp)" 'from 8.8.8.8 203.0.113.1'
