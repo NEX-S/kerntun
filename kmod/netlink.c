@@ -10,6 +10,7 @@ static const struct nla_policy kt_policy[KT_A_MAX + 1] = {
 	[KT_A_RX] = NLA_POLICY_EXACT_LEN(sizeof(struct kt_dir_keys)),
 	[KT_A_REMOTE] = { .type = NLA_U64 },
 	[KT_A_SESSION_ID] = { .type = NLA_U32 },
+	[KT_A_SERVER] = { .type = NLA_FLAG },
 };
 
 /* RTNL serializes everything that changes sessions. */
@@ -32,16 +33,6 @@ static int kt_pre_doit(const struct genl_split_ops *ops, struct sk_buff *skb, st
 static void kt_post_doit(const struct genl_split_ops *ops, struct sk_buff *skb, struct genl_info *info)
 {
 	rtnl_unlock();
-}
-
-static struct kt_session *kt_session_find(struct kt_dev *kt, u32 id)
-{
-	struct kt_session *s;
-
-	list_for_each_entry(s, &kt->sessions, node)
-		if (s->id == id)
-			return s;
-	return NULL;
 }
 
 static int kt_nl_session_new(struct sk_buff *skb, struct genl_info *info)
@@ -77,6 +68,7 @@ static int kt_nl_session_new(struct sk_buff *skb, struct genl_info *info)
 		goto fail;
 	}
 	s->kt = kt;
+	s->server = nla_get_flag(a[KT_A_SERVER]);
 	s->id = kt->last_id + 1;
 	s->udp = sk_is_udp(s->sock->sk);
 	if (s->udp) {
@@ -104,41 +96,24 @@ fail:
 	return err;
 }
 
-static int kt_nl_session_del(struct sk_buff *skb, struct genl_info *info)
-{
-	struct kt_session *s = kt_session_find(info->user_ptr[0],
-					       nla_get_u32_default(info->attrs[KT_A_SESSION_ID], 0));
-
-	if (!s)
-		return -ENOENT;
-	kt_session_del(s);
-	return 0;
-}
-
-static int kt_nl_dev_set(struct sk_buff *skb, struct genl_info *info)
+static int kt_nl_session_change(struct sk_buff *skb, struct genl_info *info)
 {
 	struct kt_dev *kt = info->user_ptr[0];
-	struct nlattr *fd = info->attrs[KT_A_FD];
+	u32 id = nla_get_u32_default(info->attrs[KT_A_SESSION_ID], 0);
 	struct kt_session *s;
 	int err;
 
-	if (kt->death_event)
-		return -EBUSY;
-	if (fd) {
-		struct eventfd_ctx *ctx;
-
-		/* Set once before attach; data paths can use it without a lock. */
-		if (!list_empty(&kt->sessions))
-			return -EBUSY;
-		ctx = eventfd_ctx_fdget(nla_get_u32(fd));
-		if (IS_ERR(ctx))
-			return PTR_ERR(ctx);
-		kt->death_event = ctx;
+	list_for_each_entry(s, &kt->sessions, node)
+		if (s->id == id)
+			break;
+	if (list_entry_is_head(s, &kt->sessions, node))
+		return -ENOENT;
+	if (info->genlhdr->cmd == KT_CMD_SESSION_DEL) {
+		kt_session_del(s);
 		return 0;
 	}
-	s = kt_session_find(kt, nla_get_u32_default(info->attrs[KT_A_SESSION_ID], 0));
-	if (!s)
-		return -ENOENT;
+	if (s->server)
+		return -EINVAL;
 	if (!s->udp) {
 		err = kt_tcp_activate(s);
 		if (err)
@@ -191,8 +166,8 @@ static int kt_nl_dev_get(struct sk_buff *skb, struct genl_info *info)
 
 static const struct genl_ops kt_ops[] = {
 	{ .cmd = KT_CMD_SESSION_NEW, .flags = GENL_ADMIN_PERM, .doit = kt_nl_session_new },
-	{ .cmd = KT_CMD_SESSION_DEL, .flags = GENL_ADMIN_PERM, .doit = kt_nl_session_del },
-	{ .cmd = KT_CMD_DEV_SET, .flags = GENL_ADMIN_PERM, .doit = kt_nl_dev_set },
+	{ .cmd = KT_CMD_SESSION_DEL, .flags = GENL_ADMIN_PERM, .doit = kt_nl_session_change },
+	{ .cmd = KT_CMD_SESSION_SELECT, .flags = GENL_ADMIN_PERM, .doit = kt_nl_session_change },
 	{ .cmd = KT_CMD_DEV_GET, .flags = GENL_ADMIN_PERM, .doit = kt_nl_dev_get },
 };
 

@@ -44,14 +44,18 @@ func TestDNSForwardAndStop(t *testing.T) {
 	defer peer.Close()
 	p := dnsProxy{
 		domains: map[string]bool{"cn.test": true},
+		fail:    func(err error) { t.Error(err) },
 		dial: func(ctx context.Context, network string, direct bool) (net.Conn, error) {
-			if !direct {
-				t.Errorf("expected direct %s", network)
-			}
 			if network == "udp" {
+				if !direct {
+					return nil, net.ErrClosed
+				}
 				close(dialing)
 				<-ctx.Done()
 				return late, nil
+			}
+			if !direct {
+				t.Error("expected direct TCP")
 			}
 			select {
 			case upstream := <-next:
@@ -119,11 +123,28 @@ func TestDNSForwardAndStop(t *testing.T) {
 	exchange(large, large)
 	exchange(reply, reply)
 
-	// Stop with one direct TCP query in flight and a UDP dial completing late.
-	resolver := query()
+	// A failed tunnel dial must return SERVFAIL without trying the direct path.
 	datagram, err := net.Dial("udp4", udp.LocalAddr().String())
 	must(err)
 	defer datagram.Close()
+	must(datagram.SetDeadline(deadline))
+	q.Questions[0].Name = dnsmessage.MustNewName("notcn.test.")
+	unlisted, err := q.Pack()
+	must(err)
+	_, err = datagram.Write(unlisted)
+	must(err)
+	q.Response, q.RCode = true, dnsmessage.RCodeServerFailure
+	want, err := q.Pack()
+	must(err)
+	got := make([]byte, 512)
+	n, err := datagram.Read(got)
+	must(err)
+	if !bytes.Equal(got[:n], want) {
+		t.Fatalf("unexpected UDP reply: %x", got[:n])
+	}
+
+	// Stop with one direct TCP query in flight and a UDP dial completing late.
+	resolver := query()
 	_, err = datagram.Write(wire)
 	must(err)
 	select {

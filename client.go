@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"fmt"
 	"log"
 	"net"
@@ -12,11 +11,10 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
-	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
-	"github.com/BurntSushi/toml"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/sys/unix"
@@ -39,6 +37,7 @@ type client struct {
 	cfg            *ClientConfig
 	k              *kernel
 	mode           string
+	fail           context.CancelCauseFunc
 	stopDNS        func()
 	home, physical *os.File
 
@@ -50,17 +49,15 @@ type client struct {
 }
 
 func runClient(path string) error {
-	cfg := &ClientConfig{}
-	if _, err := toml.DecodeFile(path, cfg); err != nil {
-		return err
-	}
-	if cfg.PSK == nil {
-		return fmt.Errorf("%s: missing psk", path)
-	}
-	k, err := openKernel()
+	cfg, err := loadClient(path)
 	if err != nil {
 		return err
 	}
+	k, err := openKernel(false)
+	if err != nil {
+		return err
+	}
+	defer k.conn.Close()
 	c := &client{cfg: cfg, k: k}
 	if c.home, err = os.Open("/proc/self/ns/net"); err != nil {
 		return err
@@ -71,17 +68,31 @@ func runClient(path string) error {
 	}
 	defer c.physical.Close()
 
+	// Only the daemon should notify systemd, not the resolvectl children.
+	notifySocket := os.Getenv("NOTIFY_SOCKET")
+	os.Unsetenv("NOTIFY_SOCKET")
 	reload := make(chan os.Signal, 1)
 	signal.Notify(reload, syscall.SIGHUP)
 	defer signal.Stop(reload)
-	if err := c.applyMode(true); err != nil {
+
+	ctx, fail := context.WithCancelCause(context.Background())
+	c.fail = fail
+	var workers sync.WaitGroup
+	defer func() {
+		fail(nil)
+		c.closeDNS()
+		workers.Wait()
+	}()
+	if err := c.applyMode(); err != nil {
 		return err
 	}
 	// A slow handshake must not stall a switch to global.
 	started := make(chan struct{})
-	go c.maintain(started)
+	workers.Go(func() { fail(c.maintain(ctx, started)) })
 	for {
 		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
 		case <-started:
 			started = nil
 		case <-reload:
@@ -90,38 +101,43 @@ func runClient(path string) error {
 				if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
 					return err
 				}
-				if err := notify(fmt.Sprintf("RELOADING=1\nMONOTONIC_USEC=%d", ts.Nano()/1000)); err != nil {
+				if err := notify(notifySocket, fmt.Sprintf("RELOADING=1\nMONOTONIC_USEC=%d", ts.Nano()/1000)); err != nil {
 					return err
 				}
 			}
-			if err := c.applyMode(false); err != nil {
+			if err := c.applyMode(); err != nil {
 				return err
 			}
 			if started != nil {
 				continue
 			}
 		}
-		if err := notify("READY=1\nSTATUS=" + c.mode); err != nil {
+		if err := notify(notifySocket, "READY=1\nSTATUS="+c.mode); err != nil {
 			return err
 		}
 	}
 }
 
-func (c *client) maintain(started chan<- struct{}) {
-	if err := c.promote(c.connectAny("udp")); err != nil {
-		log.Fatal(err)
+func (c *client) maintain(ctx context.Context, started chan<- struct{}) error {
+	if err := c.reconnect(ctx, "udp"); err != nil {
+		return err
 	}
 	close(started)
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
 	for {
-		if err := c.tick(); err != nil {
-			log.Fatal(err)
+		if err := c.tick(ctx); err != nil {
+			return err
 		}
-		time.Sleep(time.Second)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
 	}
 }
 
-func notify(message string) error {
-	addr := os.Getenv("NOTIFY_SOCKET")
+func notify(addr, message string) error {
 	if addr == "" {
 		return nil // not started by systemd
 	}
@@ -134,7 +150,7 @@ func notify(message string) error {
 	return err
 }
 
-func (c *client) tick() error {
+func (c *client) tick(ctx context.Context) error {
 	sessions, err := c.k.devGet("kt0")
 	if err != nil {
 		return err
@@ -160,11 +176,10 @@ func (c *client) tick() error {
 	var why string
 	switch {
 	case trial && prev.alive() && (dead || bad):
-		log.Print("udp trial failed, back to tcp")
-		return c.promote(c.prev)
+		return c.promote(c.prev, "udp trial failed, back to tcp")
 	case dead:
 		log.Printf("%s session lost (tx %d, errno %d), reconnecting", t, s.TX, s.Errno)
-		return c.promote(c.connectAny(t))
+		return c.reconnect(ctx, t)
 	case bad:
 		t, why = "tcp", "udp degraded, switching to tcp"
 	case max(s.TX, s.Next) >= s.Limit/2:
@@ -184,20 +199,19 @@ func (c *client) tick() error {
 	default:
 		return nil
 	}
-	next, err := c.connect(t)
+	next, err := c.connect(ctx, t)
 	if err != nil {
 		log.Printf("connect %s: %v", t, err)
 		// After a server restart the UDP route may work but its keys are gone.
 		if bad && s.Missed > window {
-			return c.promote(c.connectAny("udp"))
+			return c.reconnect(ctx, "udp")
 		}
 		if t == "udp" && !udp {
 			c.scheduleUDP(time.Now())
 		}
 		return nil
 	}
-	log.Print(why)
-	return c.promote(next)
+	return c.promote(next, why)
 }
 
 func (s sessionStats) alive() bool {
@@ -233,8 +247,8 @@ func (c *client) degraded(b sessionStats) bool {
 }
 
 // Keep the replaced session for late packets and UDP trial rollback.
-func (c *client) promote(s session) error {
-	if err := c.k.set("kt0", cmdDevSet, attrSessionID, s.id); err != nil {
+func (c *client) promote(s session, why string) error {
+	if err := c.k.changeSession("kt0", cmdSessionSelect, s.id); err != nil {
 		return err
 	}
 	if c.prev.id != 0 && c.prev.id != s.id {
@@ -245,56 +259,49 @@ func (c *client) promote(s session) error {
 		c.scheduleUDP(now)
 	}
 	c.prev, c.cur, c.since, c.hist = c.cur, s, now, [window]sessionStats{}
+	log.Print(why)
 	return nil
 }
 
 func (c *client) drop(id uint32) {
-	if err := c.k.sessionDel("kt0", id); err != nil {
+	if err := c.k.changeSession("kt0", cmdSessionDel, id); err != nil {
 		log.Printf("delete session %d: %v", id, err)
 	}
 }
 
-func (c *client) connectAny(first string) session {
+func (c *client) reconnect(ctx context.Context, first string) error {
 	order := [2]string{"udp", "tcp"}
 	if first == "tcp" {
 		order[0], order[1] = order[1], order[0]
 	}
 	for {
 		for _, t := range order {
-			s, err := c.connect(t)
+			s, err := c.connect(ctx, t)
 			if err == nil {
-				log.Printf("connected over %s", t)
-				return s
+				return c.promote(s, "connected over "+t)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
 			log.Printf("connect %s: %v", t, err)
 		}
-		time.Sleep(5 * time.Second)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
 	}
 }
 
-func (c *client) connect(network string) (session, error) {
+func (c *client) connect(ctx context.Context, network string) (session, error) {
 	timeout, dial := 10*time.Second, c.connectTCP
 	if network == "udp" {
 		timeout, dial = 3*time.Second, c.connectUDP
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	id, err := dial(ctx)
 	return session{id, network}, err
-}
-
-func (c *client) authRequest(ctx context.Context, cs tls.ConnectionState) (*http.Request, *sessionKeys, error) {
-	ekm, err := exporter(cs)
-	if err != nil {
-		return nil, nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+c.cfg.SNI+"/", nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	sid := base64.RawURLEncoding.EncodeToString(c.cfg.PSK.tag(ekm))
-	req.Header.Set("Cookie", "sid="+sid+"; down="+strconv.Itoa(c.cfg.Down))
-	return req, c.cfg.PSK.keys(ekm, false), nil
 }
 
 func (c *client) connectUDP(ctx context.Context) (id uint32, err error) {
@@ -325,13 +332,9 @@ func (c *client) connectUDP(ctx context.Context) (id uint32, err error) {
 	if err != nil {
 		return 0, err
 	}
-	resp, err := (&http3.Transport{}).NewClientConn(qc).RoundTrip(req)
-	if err != nil {
+	h3 := (&http3.Transport{}).NewClientConn(qc)
+	if err := accepted(h3.RoundTrip(req)); err != nil {
 		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		return 0, fmt.Errorf("server did not accept tunnel session: %s", resp.Status)
 	}
 	return c.k.installUDP("kt0", udp, keys, remote)
 }
@@ -344,10 +347,9 @@ func (c *client) connectTCP(ctx context.Context) (uint32, error) {
 		return 0, err
 	}
 	defer tcp.Close()
-	deadline, _ := ctx.Deadline()
-	if err := tcp.SetDeadline(deadline); err != nil {
-		return 0, err
-	}
+	// Request.Write and ReadResponse don't observe the handshake context.
+	stop := context.AfterFunc(ctx, func() { tcp.Close() })
+	defer stop()
 
 	tc := tls.Client(tcp, clientTLSConfig(c.cfg, "http/1.1"))
 	if err := tc.HandshakeContext(ctx); err != nil {
@@ -360,12 +362,19 @@ func (c *client) connectTCP(ctx context.Context) (uint32, error) {
 	if err := req.Write(tc); err != nil {
 		return 0, err
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(tc), req)
-	if err != nil {
+	if err := accepted(http.ReadResponse(bufio.NewReader(tc), req)); err != nil {
 		return 0, err
 	}
-	if resp.StatusCode != http.StatusNoContent {
-		return 0, fmt.Errorf("server did not accept tunnel session: %s", resp.Status)
-	}
 	return c.k.installTCP("kt0", tcp, keys, c.cfg.Up, c.cfg.Down)
+}
+
+func accepted(resp *http.Response, err error) error {
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("server did not accept tunnel session: %s", resp.Status)
+	}
+	return nil
 }

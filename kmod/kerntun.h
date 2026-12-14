@@ -4,7 +4,6 @@
 
 #include <crypto/aead.h>
 #include <crypto/aes.h>
-#include <linux/eventfd.h>
 #include <linux/netdevice.h>
 #include <net/dst_cache.h>
 #include <net/gro_cells.h>
@@ -34,7 +33,7 @@ struct kt_session {
 	u32 id;
 	struct kt_dev *kt;
 	struct list_head node;		/* kt->sessions */
-	bool udp;
+	bool udp, server;
 	int error;			/* first terminal error, zero while alive */
 	struct socket *sock;		/* file reference held until the session is freed */
 	struct kt_key tx, rx;
@@ -74,7 +73,6 @@ struct kt_dev {
 	struct list_head sessions;	/* protected by rtnl */
 	spinlock_t tx_lock;		/* serialize session switches and TCP backpressure */
 	struct kt_session __rcu *tx;
-	struct eventfd_ctx *death_event;	/* server only */
 	u32 last_id, selected;		/* selected is a high-water mark, even after rollback */
 };
 
@@ -123,7 +121,6 @@ int kt_tcp_attach(struct kt_session *s);
 int kt_tcp_activate(struct kt_session *s);
 void kt_tcp_detach(struct kt_session *s);
 int kt_tcp_xmit(struct kt_session *s, struct sk_buff *skb);
-void kt_tcp_init(void);
 
 /* netlink.c */
 extern struct genl_family kt_genl_family;

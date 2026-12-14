@@ -6,7 +6,6 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
-	"os"
 	"syscall"
 	"time"
 
@@ -16,12 +15,12 @@ import (
 )
 
 // Must match kmod/uapi.h.
-const kernelVersion = 3
+const kernelVersion = 4
 
 const (
 	cmdSessionNew = 1 + iota
 	cmdSessionDel
-	cmdDevSet
+	cmdSessionSelect
 	cmdDevGet
 )
 
@@ -32,6 +31,8 @@ const (
 	attrRx
 	attrRemote
 	attrSessionID
+	attrSession
+	attrServer
 )
 
 type sessionStats struct {
@@ -44,9 +45,10 @@ type sessionStats struct {
 type kernel struct {
 	conn   *genetlink.Conn
 	family uint16
+	server bool
 }
 
-func openKernel() (*kernel, error) {
+func openKernel(server bool) (*kernel, error) {
 	conn, err := genetlink.Dial(nil)
 	if err != nil {
 		return nil, err
@@ -59,7 +61,7 @@ func openKernel() (*kernel, error) {
 		conn.Close()
 		return nil, err
 	}
-	return &kernel{conn, family.ID}, nil
+	return &kernel{conn, family.ID, server}, nil
 }
 
 func (k *kernel) exec(cmd uint8, flags netlink.HeaderFlags, ae *netlink.AttributeEncoder) (*netlink.AttributeDecoder, error) {
@@ -83,6 +85,7 @@ func (k *kernel) sessionNew(dev string, fd int, keys *sessionKeys, remote netip.
 	ae := netlink.NewAttributeEncoder()
 	ae.String(attrIfname, dev)
 	ae.Uint32(attrFD, uint32(fd))
+	ae.Flag(attrServer, k.server)
 	ae.Bytes(attrTx, keys.tx[:])
 	ae.Bytes(attrRx, keys.rx[:])
 	if remote.IsValid() {
@@ -93,33 +96,18 @@ func (k *kernel) sessionNew(dev string, fd int, keys *sessionKeys, remote netip.
 	if err != nil {
 		return 0, err
 	}
-	ad.Next()
+	if !ad.Next() || ad.Type() != attrSessionID {
+		return 0, fmt.Errorf("missing session ID for %s", dev)
+	}
 	return ad.Uint32(), ad.Err()
 }
 
-func (k *kernel) sessionDel(dev string, id uint32) error {
-	return k.set(dev, cmdSessionDel, attrSessionID, id)
-}
-
-func (k *kernel) set(dev string, cmd uint8, attr uint16, value uint32) error {
+func (k *kernel) changeSession(dev string, cmd uint8, id uint32) error {
 	ae := netlink.NewAttributeEncoder()
 	ae.String(attrIfname, dev)
-	ae.Uint32(attr, value)
+	ae.Uint32(attrSessionID, id)
 	_, err := k.exec(cmd, netlink.Acknowledge, ae)
 	return err
-}
-
-func (k *kernel) watch(dev string) (*os.File, error) {
-	fd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), dev)
-	if err := k.set(dev, cmdDevSet, attrFD, uint32(fd)); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
 }
 
 func (k *kernel) devGet(dev string) ([]sessionStats, error) {
@@ -131,6 +119,9 @@ func (k *kernel) devGet(dev string) ([]sessionStats, error) {
 	}
 	sessions := make([]sessionStats, ad.Len())
 	for i := 0; ad.Next(); i++ {
+		if ad.Type() != attrSession {
+			return nil, fmt.Errorf("unexpected session attribute %d", ad.Type())
+		}
 		ad.Do(func(b []byte) error {
 			_, err := binary.Decode(b, binary.NativeEndian, &sessions[i])
 			return err

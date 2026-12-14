@@ -6,19 +6,19 @@ import (
 )
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "guard" {
-		if err := guard(false); err != nil {
-			log.Fatal(err)
-		}
-		return
+	args := os.Args[1:]
+	var err error
+	switch {
+	case len(args) == 1 && args[0] == "guard":
+		err = guard(false)
+	case len(args) == 2 && args[0] == "client":
+		err = runClient(args[1])
+	case len(args) == 2 && args[0] == "server":
+		err = runServer(args[1])
+	default:
+		log.Fatalf("usage: %s guard | client CONFIG | server CONFIG", os.Args[0])
 	}
-	if len(os.Args) == 3 {
-		switch os.Args[1] {
-		case "client":
-			log.Fatal(runClient(os.Args[2]))
-		case "server":
-			log.Fatal(runServer(os.Args[2]))
-		}
+	if err != nil {
+		log.Fatal(err)
 	}
-	log.Fatalf("usage: %s client|server CONFIG", os.Args[0])
 }

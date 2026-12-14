@@ -5,13 +5,13 @@
 #include <linux/types.h>
 
 #define KT_GENL_NAME	"kerntun"
-#define KT_GENL_VERSION	3
+#define KT_GENL_VERSION	4
 
 enum {
 	KT_CMD_UNSPEC,
 	KT_CMD_SESSION_NEW,
 	KT_CMD_SESSION_DEL,
-	KT_CMD_DEV_SET,		/* client: SESSION_ID to transmit on; server: eventfd for session deaths */
+	KT_CMD_SESSION_SELECT,	/* client: SESSION_ID to transmit on */
 	KT_CMD_DEV_GET,
 };
 
@@ -36,12 +36,13 @@ struct kt_dir_keys {
 enum {
 	KT_A_UNSPEC,
 	KT_A_IFNAME,		/* NUL-terminated device name */
-	KT_A_FD,		/* u32: AF_INET socket for SESSION_NEW; eventfd for DEV_SET */
+	KT_A_FD,		/* u32: AF_INET socket for SESSION_NEW */
 	KT_A_TX,		/* struct kt_dir_keys */
 	KT_A_RX,		/* struct kt_dir_keys */
 	KT_A_REMOTE,		/* u64: IPv4 << 16 | port, host order, UDP only */
 	KT_A_SESSION_ID,	/* u32 */
 	KT_A_SESSION,		/* struct kt_stats, one per session in DEV_GET */
+	KT_A_SERVER,		/* flag: select on receive and reap on failure */
 	__KT_A_MAX,
 };
 #define KT_A_MAX (__KT_A_MAX - 1)

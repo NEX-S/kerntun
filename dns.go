@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -55,11 +54,7 @@ func readDomains() (map[string]bool, error) {
 	return domains, nil
 }
 
-func (c *client) startDNS() (func(), error) {
-	domains, err := readDomains()
-	if err != nil {
-		return nil, err
-	}
+func (c *client) startDNS(domains map[string]bool) (func(), error) {
 	addr := netip.AddrPortFrom(c.cfg.Address, 53)
 	pc, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(addr))
 	if err != nil {
@@ -70,75 +65,72 @@ func (c *client) startDNS() (func(), error) {
 		pc.Close()
 		return nil, err
 	}
-	proxy := dnsProxy{domains: domains, dial: c.dialDNS}
+	proxy := dnsProxy{domains: domains, dial: c.dialDNS, fail: c.fail}
 	return proxy.serve(pc, l), nil
+}
+
+func (c *client) closeDNS() {
+	if c.stopDNS != nil {
+		c.stopDNS()
+		c.stopDNS = nil
+	}
 }
 
 type dnsProxy struct {
 	domains map[string]bool
 	dial    func(context.Context, string, bool) (net.Conn, error)
+	fail    func(error)
+}
 
-	mu     sync.Mutex
-	active map[net.Conn]bool // accepted TCP clients and in-flight upstreams
+type dnsSocket struct {
+	mu   sync.Mutex
+	conn net.Conn
+}
+
+// The worker and shutdown race to clear the slot. Only one closes the socket.
+func (s *dnsSocket) set(conn net.Conn) {
+	s.mu.Lock()
+	old := s.conn
+	s.conn = conn
+	s.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
 }
 
 func (p *dnsProxy) serve(pc *net.UDPConn, l *net.TCPListener) func() {
-	p.active = make(map[net.Conn]bool)
 	ctx, cancel := context.WithCancel(context.Background())
 	var workers sync.WaitGroup
 	// Separate limits keep idle TCP clients from starving UDP.
-	for range 16 {
-		workers.Go(func() { p.serveUDP(ctx, pc) })
-		workers.Go(func() { p.serveTCP(ctx, l) })
+	var udp, tcp, clients [16]dnsSocket
+	for i := range udp {
+		workers.Go(func() { p.serveUDP(ctx, pc, &udp[i]) })
+		workers.Go(func() { p.serveTCP(ctx, l, &tcp[i], &clients[i]) })
 	}
 	return func() {
 		cancel()
 		pc.Close()
 		l.Close()
-		// Take ownership of open sockets. A concurrent dial may still finish.
-		p.mu.Lock()
-		active := p.active
-		p.active = nil
-		p.mu.Unlock()
-		for conn := range active {
-			conn.Close()
+		for i := range udp {
+			udp[i].set(nil)
+			tcp[i].set(nil)
+			clients[i].set(nil)
 		}
 		workers.Wait()
 	}
 }
 
-func (p *dnsProxy) track(conn net.Conn) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.active == nil {
-		conn.Close()
-		return false
-	}
-	p.active[conn] = true
-	return true
-}
-
-func (p *dnsProxy) close(conn net.Conn) {
-	p.mu.Lock()
-	open := p.active != nil
-	delete(p.active, conn)
-	p.mu.Unlock()
-	if open {
-		conn.Close()
-	}
-}
-
-func (p *dnsProxy) serveUDP(ctx context.Context, pc *net.UDPConn) {
+func (p *dnsProxy) serveUDP(ctx context.Context, pc *net.UDPConn, upstream *dnsSocket) {
 	buf := make([]byte, 65535)
 	for ctx.Err() == nil {
 		n, from, err := pc.ReadFromUDPAddrPort(buf)
-		if errors.Is(err, net.ErrClosed) {
+		if err != nil {
+			if ctx.Err() == nil {
+				p.fail(err)
+			}
 			return
 		}
-		if err != nil {
-			log.Fatal(err)
-		}
-		if a := p.answer(ctx, "udp", buf[:n], buf); a != nil {
+		if a := p.answer(ctx, upstream, "udp", buf[:n], buf); a != nil {
 			if _, err := pc.WriteToUDPAddrPort(a, from); err != nil && ctx.Err() == nil {
 				log.Print(err)
 			}
@@ -146,26 +138,24 @@ func (p *dnsProxy) serveUDP(ctx context.Context, pc *net.UDPConn) {
 	}
 }
 
-func (p *dnsProxy) serveTCP(ctx context.Context, l *net.TCPListener) {
+func (p *dnsProxy) serveTCP(ctx context.Context, l *net.TCPListener, upstream, downstream *dnsSocket) {
 	var q, a []byte
 	for ctx.Err() == nil {
 		conn, err := l.AcceptTCP()
-		if errors.Is(err, net.ErrClosed) {
-			return
-		}
 		if err != nil {
-			log.Fatal(err)
-		}
-		if !p.track(conn) {
+			if ctx.Err() == nil {
+				p.fail(err)
+			}
 			return
 		}
+		downstream.set(conn)
 		for ctx.Err() == nil {
 			conn.SetDeadline(time.Now().Add(dnsTimeout))
 			q, err = readFramed(conn, q)
 			if err != nil {
 				break
 			}
-			a = p.answer(ctx, "tcp", q, a)
+			a = p.answer(ctx, upstream, "tcp", q, a)
 			if a == nil {
 				break
 			}
@@ -173,7 +163,7 @@ func (p *dnsProxy) serveTCP(ctx context.Context, l *net.TCPListener) {
 				break
 			}
 		}
-		p.close(conn)
+		downstream.set(nil)
 	}
 }
 
@@ -197,7 +187,7 @@ func (p *dnsProxy) direct(n *dnsmessage.Name) bool {
 	return false
 }
 
-func (p *dnsProxy) answer(ctx context.Context, network string, q, buf []byte) []byte {
+func (p *dnsProxy) answer(ctx context.Context, upstream *dnsSocket, network string, q, buf []byte) []byte {
 	msg := q
 	if network == "tcp" {
 		msg = q[2:]
@@ -210,7 +200,7 @@ func (p *dnsProxy) answer(ctx context.Context, network string, q, buf []byte) []
 	if err != nil {
 		return nil
 	}
-	a, err := p.forward(ctx, network, p.direct(&question.Name), q, buf)
+	a, err := p.forward(ctx, upstream, network, p.direct(&question.Name), q, buf)
 	if err == nil {
 		return a
 	}
@@ -224,15 +214,16 @@ func (p *dnsProxy) answer(ctx context.Context, network string, q, buf []byte) []
 	return append(buf[:0], q...)
 }
 
-func (p *dnsProxy) forward(ctx context.Context, network string, direct bool, q, buf []byte) ([]byte, error) {
+func (p *dnsProxy) forward(ctx context.Context, upstream *dnsSocket, network string, direct bool, q, buf []byte) ([]byte, error) {
 	conn, err := p.dial(ctx, network, direct)
 	if err != nil {
 		return nil, err
 	}
-	if !p.track(conn) {
-		return nil, net.ErrClosed
+	upstream.set(conn)
+	defer upstream.set(nil)
+	if err := ctx.Err(); err != nil { // dial may have completed after shutdown
+		return nil, err
 	}
-	defer p.close(conn)
 	conn.SetDeadline(time.Now().Add(dnsTimeout))
 	if _, err := conn.Write(q); err != nil {
 		return nil, err
@@ -253,10 +244,11 @@ func bindTunnel(_, _ string, c syscall.RawConn) error {
 }
 
 func (c *client) dialDNS(ctx context.Context, network string, direct bool) (net.Conn, error) {
-	d := net.Dialer{Timeout: dnsTimeout}
+	var d net.Dialer
 	dial := func(ip netip.Addr) (net.Conn, error) {
 		addr := netip.AddrPortFrom(ip, 53)
 		if network == "tcp" {
+			d.Timeout = dnsTimeout // Only TCP waits for a handshake.
 			return d.DialTCP(ctx, "tcp4", netip.AddrPort{}, addr)
 		}
 		return d.DialUDP(ctx, "udp4", netip.AddrPort{}, addr)

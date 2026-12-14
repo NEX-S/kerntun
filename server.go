@@ -2,22 +2,17 @@ package main
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/tls"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 
 	"github.com/BurntSushi/toml"
 	"github.com/quic-go/quic-go"
@@ -47,28 +42,18 @@ func runServer(path string) error {
 	if _, err := toml.DecodeFile(path, cfg); err != nil {
 		return err
 	}
-	s := &server{bandwidth: cfg.Bandwidth, site: http.FileServer(http.Dir(cfg.Site))}
-	files, err := filepath.Glob(filepath.Join(filepath.Dir(path), "clients", "*.toml"))
+	if cfg.Site == "" || cfg.Cert == "" || cfg.Key == "" || cfg.Bandwidth <= 0 {
+		return fmt.Errorf("%s: site, cert, key and positive bandwidth required", path)
+	}
+	peers, err := loadPeers(filepath.Join(filepath.Dir(path), "clients"))
 	if err != nil {
 		return err
 	}
-	for _, f := range files {
-		p := new(peer)
-		if _, err := toml.DecodeFile(f, p); err != nil {
-			return err
-		}
-		if p.PSK == nil {
-			return fmt.Errorf("%s: missing psk", f)
-		}
-		if p.address, err = netip.ParseAddr(strings.TrimSuffix(filepath.Base(f), ".toml")); err != nil {
-			return err
-		}
-		p.dev = "kt-" + strconv.Itoa(int(p.address.As4()[3]))
-		s.peers = append(s.peers, p)
-	}
-	if s.k, err = openKernel(); err != nil {
+	s := &server{peers: peers, bandwidth: cfg.Bandwidth, site: http.FileServer(http.Dir(cfg.Site))}
+	if s.k, err = openKernel(true); err != nil {
 		return err
 	}
+	defer s.k.conn.Close()
 	wan, err := wanAddr(cfg.WAN)
 	if err != nil {
 		return err
@@ -77,35 +62,32 @@ func runServer(path string) error {
 		return err
 	}
 
-	for _, p := range s.peers {
-		dead, err := s.k.watch(p.dev)
-		if err != nil {
-			return err
-		}
-		go s.reap(p, dead)
-	}
-
 	https, web := netip.AddrPortFrom(wan, port), netip.AddrPortFrom(wan, 80)
 	if s.udp, err = net.ListenUDP("udp4", net.UDPAddrFromAddrPort(https)); err != nil {
 		return err
 	}
+	defer s.udp.Close()
 
 	tlsConf := &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 		// Read per handshake, so that a renewed certificate needs no restart.
 		c, err := tls.LoadX509KeyPair(cfg.Cert, cfg.Key)
 		return &c, err
 	}}
-	h3 := newHTTP3Server(tlsConf, http.HandlerFunc(s.handle))
-	h2 := &http.Server{Addr: https.String(), Handler: http.HandlerFunc(s.handle), TLSConfig: tlsConf}
+	h3 := newHTTP3Server(tlsConf, s)
+	defer h3.Close()
+	h2 := &http.Server{Addr: https.String(), Handler: s, TLSConfig: tlsConf}
+	defer h2.Close()
 	mux := http.NewServeMux()
 	mux.Handle("/.well-known/acme-challenge/", s.site)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusMovedPermanently)
 	})
+	httpServer := &http.Server{Addr: web.String(), Handler: mux}
+	defer httpServer.Close()
 	errc := make(chan error, 3)
 	go func() { errc <- h3.Serve(s.udp) }()
 	go func() { errc <- h2.ListenAndServeTLS("", "") }()
-	go func() { errc <- (&http.Server{Addr: web.String(), Handler: mux}).ListenAndServe() }()
+	go func() { errc <- httpServer.ListenAndServe() }()
 	return <-errc
 }
 
@@ -122,40 +104,7 @@ func newHTTP3Server(tlsConf *tls.Config, handler http.Handler) *http3.Server {
 	}
 }
 
-func (s *server) authenticate(r *http.Request) (*peer, *sessionKeys) {
-	cs := r.TLS
-	if cs == nil || !cs.HandshakeComplete || cs.Version != tls.VersionTLS13 || cs.CurveID != tls.X25519MLKEM768 {
-		return nil, nil
-	}
-	c, err := r.Cookie("sid")
-	if err != nil || len(c.Value) != base64.RawURLEncoding.EncodedLen(16) {
-		return nil, nil
-	}
-	tag, err := base64.RawURLEncoding.Strict().DecodeString(c.Value)
-	if err != nil {
-		return nil, nil
-	}
-	ekm, err := exporter(*cs)
-	if err != nil {
-		return nil, nil
-	}
-	for _, p := range s.peers {
-		if !hmac.Equal(tag, p.PSK.tag(ekm)) {
-			continue
-		}
-		// HTTP/3 streams share an exporter. Reinstalling its keys would reuse nonces.
-		if r.ProtoMajor == 3 {
-			used, ok := r.Context().Value(sessionUsedKey{}).(*atomic.Bool)
-			if !ok || used.Swap(true) {
-				return nil, nil
-			}
-		}
-		return p, p.PSK.keys(ekm, true)
-	}
-	return nil, nil
-}
-
-func (s *server) handle(w http.ResponseWriter, r *http.Request) {
+func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	remote, isH3 := r.Context().Value(http3.RemoteAddrContextKey).(*net.UDPAddr)
 	if !isH3 {
 		w.Header().Set("Alt-Svc", `h3=":443"`)
@@ -229,34 +178,8 @@ func (s *server) handoffTCP(h http.Hijacker, p *peer, keys *sessionKeys, down in
 	}
 	// The client waits for this response before sending its first data record.
 	if _, err := conn.Write([]byte("HTTP/1.1 204 No Content\r\n\r\n")); err != nil {
-		return errors.Join(err, s.k.sessionDel(p.dev, id))
+		return errors.Join(err, s.k.changeSession(p.dev, cmdSessionDel, id))
 	}
 	log.Printf("%s: tcp session %d from %v", p.Name, id, raw.RemoteAddr())
 	return nil
-}
-
-func (s *server) reap(p *peer, dead *os.File) {
-	defer dead.Close()
-	var event [8]byte
-	for {
-		if _, err := dead.Read(event[:]); err != nil {
-			log.Fatal(err)
-		}
-		sessions, err := s.k.devGet(p.dev)
-		if errors.Is(err, syscall.ENODEV) {
-			return
-		}
-		if err != nil {
-			log.Fatalf("%s: %v", p.Name, err)
-		}
-		for _, ss := range sessions {
-			if ss.Errno == 0 {
-				continue
-			}
-			log.Printf("%s: session %d dead: %v", p.Name, ss.ID, syscall.Errno(ss.Errno))
-			if err := s.k.sessionDel(p.dev, ss.ID); err != nil {
-				log.Printf("%s: delete session %d: %v", p.Name, ss.ID, err)
-			}
-		}
-	}
 }

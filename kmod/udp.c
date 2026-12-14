@@ -84,7 +84,7 @@ static int kt_udp_rcv(struct sock *sk, struct sk_buff *skb)
 	if (pn >= KT_UDP_LIMIT || kt_open(s, pn, skb, KT_HDR_LEN) || !kt_replay_accept(s, pn))
 		goto drop;
 
-	if (s->kt->death_event)
+	if (s->server)
 		WRITE_ONCE(s->last_rx, jiffies);
 	remote = kt_remote(ip_hdr(skb)->saddr, udp_hdr(skb)->source);
 	if (remote != atomic64_read(&s->remote)) {
@@ -93,7 +93,7 @@ static int kt_udp_rcv(struct sock *sk, struct sk_buff *skb)
 	}
 
 	if (hdr[KT_HDR_LEN] == KT_REPORT && skb->len == KT_HDR_LEN + 1 + KT_MTU + KT_TAG) {
-		if (s->kt->death_event) {
+		if (s->server) {
 			kt_select(s, false);
 			kt_udp_report(s);
 		} else {
@@ -207,7 +207,7 @@ static void kt_udp_report(struct kt_session *s)
 	skb_reserve(skb, KT_HEADROOM - 1);
 	data = skb_put_zero(skb, KT_MTU + 1);
 	data[0] = KT_REPORT;
-	if (s->kt->death_event) {
+	if (s->server) {
 		spin_lock(&s->rx_lock);
 		put_unaligned_be32(s->rx_packets, data + 1);
 		put_unaligned_be32(s->rx_next, data + 5);
@@ -222,7 +222,7 @@ static void kt_udp_ka(struct timer_list *t)
 	unsigned long now = jiffies;
 	bool probe;
 
-	if (s->kt->death_event) {
+	if (s->server) {
 		unsigned long expires = READ_ONCE(s->last_rx) + KT_LIVENESS;
 
 		if (time_after_eq(now, expires))
@@ -292,7 +292,7 @@ int kt_udp_attach(struct kt_session *s)
 		setup_udp_tunnel_sock(sock_net(sk), sk, &cfg);
 	}
 	hash_add_rcu(table->sessions, &s->sock_node, s->rx.cid);
-	if (s->kt->death_event)
+	if (s->server)
 		mod_timer(&s->ka_timer, jiffies + KT_LIVENESS);
 out:
 	release_sock(sk);
@@ -320,7 +320,7 @@ void kt_udp_detach(struct kt_session *s)
 	}
 	release_sock(sk);
 
-	synchronize_rcu();
+	synchronize_net();
 	kfree(table);
 	timer_shutdown_sync(&s->ka_timer);
 	dst_cache_destroy(&s->dst_cache);

@@ -14,15 +14,13 @@
 /* lockdep: xmit can run inside the rx path of another TCP socket, whose slock is held */
 #define KT_SLOCK_NESTING	2
 
-static struct proto kt_tcp_prot;
-
 static void kt_tcp_fail(struct kt_session *s)
 {
 	strp_stop(&s->strp);
 	kt_session_dead(s, EBADMSG);
 }
 
-/* Writes sealed records to the socket, resuming a partial write. Caller holds sk_lock.slock or owns the socket. */
+/* The socket spinlock protects the record queue and the coalescing tail. */
 static void kt_tcp_flush(struct kt_session *s)
 {
 	struct sock *sk = s->sock->sk;
@@ -36,6 +34,10 @@ static void kt_tcp_flush(struct kt_session *s)
 		__skb_queue_purge(&s->tx_queue);
 		return;
 	}
+	if (sock_owned_by_user(sk)) {
+		schedule_work(&s->tx_work);
+		goto blocked;
+	}
 	while ((skb = skb_peek(&s->tx_queue))) {
 		n = skb_send_sock_locked(sk, skb, 0, skb->len);
 		if (n < 0 && n != -EAGAIN) {
@@ -46,11 +48,7 @@ static void kt_tcp_flush(struct kt_session *s)
 		if (n < (int)skb->len) {
 			if (n > 0)
 				skb_pull(skb, n);
-			/* the kernel has set SOCK_NOSPACE, sk_write_space will come */
-			guard(spinlock_bh)(&kt->tx_lock);
-			if (rcu_access_pointer(kt->tx) == s && !kt_exhausted(s))
-				netif_stop_queue(kt->dev);
-			return;
+			goto blocked; /* sk_write_space will resume the short write */
 		}
 		__skb_unlink(skb, &s->tx_queue);
 		consume_skb(skb);
@@ -60,6 +58,13 @@ static void kt_tcp_flush(struct kt_session *s)
 		if (rcu_access_pointer(kt->tx) == s)
 			netif_wake_queue(kt->dev);
 	}
+	return;
+
+blocked:
+	/* Leave further packets in the qdisc until we can drain the queue. */
+	guard(spinlock_bh)(&kt->tx_lock);
+	if (rcu_access_pointer(kt->tx) == s && !kt_exhausted(s))
+		netif_stop_queue(kt->dev);
 }
 
 /* Queues skb's contents as one sealed record. The record number is taken here,
@@ -116,8 +121,7 @@ int kt_tcp_activate(struct kt_session *s)
 	spin_lock_bh(&sk->sk_lock.slock);
 	kt_tcp_seal_tail(s);
 	kt_tcp_seal(s, skb);
-	if (!sock_owned_by_user(sk))
-		kt_tcp_flush(s);
+	kt_tcp_flush(s);
 	spin_unlock_bh(&sk->sk_lock.slock);
 	return kt_exhausted(s) ? -ENOTCONN : 0;
 }
@@ -130,8 +134,7 @@ static void kt_tcp_timeout(struct timer_list *t)
 
 	spin_lock_nested(&sk->sk_lock.slock, KT_SLOCK_NESTING);
 	kt_tcp_seal_tail(s);
-	if (!sock_owned_by_user(sk))
-		kt_tcp_flush(s);
+	kt_tcp_flush(s);
 	spin_unlock(&sk->sk_lock.slock);
 }
 
@@ -187,8 +190,7 @@ int kt_tcp_xmit(struct kt_session *s, struct sk_buff *skb)
 
 	spin_lock_nested(&sk->sk_lock.slock, KT_SLOCK_NESTING);
 	err = kt_tcp_queue(s, skb);
-	if (!sock_owned_by_user(sk))
-		kt_tcp_flush(s);
+	kt_tcp_flush(s);
 	if (!err)
 		err = -READ_ONCE(s->error);
 	spin_unlock(&sk->sk_lock.slock);
@@ -258,7 +260,7 @@ static void kt_tcp_rcv(struct strparser *strp, struct sk_buff *skb)
 	if (!in)
 		goto fail;
 	if (!in->len) {
-		if (!s->kt->death_event)
+		if (!s->server)
 			goto fail;
 		kt_select(s, s->rx_next > 1);
 		consume_skb(in);
@@ -328,24 +330,18 @@ static void kt_tcp_state_change(struct sock *sk)
 		kt_session_dead(s, sk->sk_err ?: ECONNRESET);
 }
 
-/* release_sock() runs this with sk_lock.slock held, which is what kt_tcp_flush needs */
-static void kt_tcp_release(struct sock *sk)
-{
-	scoped_guard(rcu) {
-		struct kt_session *s = rcu_dereference_sk_user_data(sk);
-
-		if (s)
-			kt_tcp_flush(s);
-	}
-	tcp_prot.release_cb(sk);
-}
-
 static void kt_tcp_tx_work(struct work_struct *work)
 {
 	struct kt_session *s = container_of(work, struct kt_session, tx_work);
+	struct sock *sk = s->sock->sk;
 
-	lock_sock(s->sock->sk);
-	release_sock(s->sock->sk);
+	/* Wait for the owner, then relinquish ownership before taking slock.
+	 * TCP can reacquire slock to drain a process-owned socket's backlog.
+	 */
+	lock_sock(sk);
+	release_sock(sk);
+	guard(spinlock_bh)(&sk->sk_lock.slock);
+	kt_tcp_flush(s);
 }
 
 int kt_tcp_attach(struct kt_session *s)
@@ -382,7 +378,6 @@ int kt_tcp_attach(struct kt_session *s)
 		sk->sk_data_ready = kt_tcp_data_ready;
 		sk->sk_write_space = kt_tcp_write_space;
 		sk->sk_state_change = kt_tcp_state_change;
-		sk->sk_prot = &kt_tcp_prot;
 		/* the socket may already hold data */
 		strp_check_rcv(&s->strp);
 	}
@@ -399,20 +394,13 @@ void kt_tcp_detach(struct kt_session *s)
 	sk->sk_data_ready = s->data_ready;
 	sk->sk_write_space = s->write_space;
 	sk->sk_state_change = s->state_change;
-	sk->sk_prot = &tcp_prot;
 	rcu_assign_sk_user_data(sk, NULL);
 	release_sock(sk);
 
-	synchronize_rcu();
+	synchronize_net();
 	strp_done(&s->strp);
 	timer_shutdown_sync(&s->tx_timer);
 	cancel_work_sync(&s->tx_work);
 	kfree_skb(s->tx_tail);
 	__skb_queue_purge(&s->tx_queue);
-}
-
-void __init kt_tcp_init(void)
-{
-	kt_tcp_prot = tcp_prot;
-	kt_tcp_prot.release_cb = kt_tcp_release;
 }

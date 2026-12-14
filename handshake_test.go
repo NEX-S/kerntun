@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -10,6 +11,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -19,6 +21,24 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
+
+func TestConcurrentTags(t *testing.T) {
+	var p psk
+	if err := p.UnmarshalText([]byte("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"8fd9d5f2e778c51f9937eb7c3fc9e095", "c9074e99cf74ea9788c53d72eed0ba31"} {
+		t.Run(want, func(t *testing.T) {
+			t.Parallel()
+			ekm := bytes.Repeat([]byte{byte(i)}, 32)
+			for range 32 {
+				if got := fmt.Sprintf("%x", p.tag(ekm)); got != want {
+					t.Fatalf("tag %d: got %s, want %s", i, got, want)
+				}
+			}
+		})
+	}
+}
 
 // TestHandshake runs the real client config and authRequest against the
 // server's authenticate over TLS and over QUIC.

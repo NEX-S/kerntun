@@ -181,7 +181,7 @@ check "1. additional IPv4 and IPv6 routes cannot bypass kt0" '! ping -qc1 -W1 19
 # session alive on both sides well past the 90s liveness timeout.
 sleep 100
 check "1b. session alive after 100s idle (QUIC connection long gone)" 'from 8.8.8.8 203.0.113.1'
-check "1b. server never deleted the session" '! grep -q "laptop: session .* dead" "$T/server.log"'
+check "1b. server never deleted the session" '! dmesg | grep -q "kt-2: session .* dead"'
 # quic-go has to answer the server's last QUIC packets until its connection idles out; closed
 # early, it leaves the server retransmitting into a socket nobody reads.
 check "1b. no unread datagrams on the outer socket" \
@@ -261,7 +261,24 @@ tcp=$(mbit -t 5 -R)
 check "6. iperf3 download over TCP ${tcp} Mbit/s (want ~100)" 'near $tcp 100'
 check "6. coalesced TLS records (length >= 8KB) on the wire" 'wait $bigrec'
 check "6. TLS 17 03 03 records on TCP/443" 'wifi3 "tcp port 443 and tcp[((tcp[12]&0xf0)>>2):2]=0x1703 and tcp[((tcp[12]&0xf0)>>2)+2]=0x03"'
-check "6. server reaps the starved UDP session after 90s" 'wait_for 120 "grep -q \"laptop: session .* dead: connection timed out\" \"\$T/server.log\""'
+
+# Stall the outer TCP socket during a transfer. A short write
+# must resume at the exact byte offset, without replacing the session.
+head -c 12M /dev/urandom >"$T/sent"
+ns isp timeout 15 ncat -l --recv-only 8.8.8.8 7001 >"$T/received" &
+sink=$!
+wait_for 3 'ns isp ss -Hlt "sport = :7001" | grep -q .'
+timeout 15 ncat --send-only 8.8.8.8 7001 <"$T/sent" &
+sender=$!
+wait_for 3 'test -s "$T/received"'
+ns isp nft 'add table inet stall; add chain inet stall f { type filter hook forward priority 0; }; add rule inet stall f tcp dport 443 counter drop'
+sleep 1
+check "6. TCP transfer hit the simulated stall" 'ns isp nft list table inet stall | grep -Eq "counter packets [1-9]"'
+ns isp nft delete table inet stall
+check "6. stalled TCP resumes byte-for-byte on the same session" \
+  'wait "$sender" && wait "$sink" && cmp "$T/sent" "$T/received" && [ "$(grep -c "laptop: tcp session" "$T/server.log")" = 1 ]'
+
+check "6. server reaps the starved UDP session after 90s" 'wait_for 120 "dmesg | grep -q \"kt-2: session .* dead: -ETIMEDOUT\""'
 ns isp nft flush chain inet block f
 # A trial that fires while UDP is still blocked backs off 2 minutes first.
 check "6. UDP trial brings UDP back" 'wait_for 180 "grep -q \"udp trial succeeded\" \"\$clog\""'

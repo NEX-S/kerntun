@@ -15,7 +15,7 @@ int kt_select(struct kt_session *s, bool rollback)
 	guard(spinlock_bh)(&kt->tx_lock);
 	if (kt_exhausted(s))
 		return -ENOTCONN;
-	if (kt->death_event) {
+	if (s->server) {
 		/* A TCP rollback retires even a trial whose first UDP report is late. */
 		if (!rollback && s->id <= kt->selected)
 			return 0;
@@ -44,8 +44,8 @@ static bool kt_stop(struct kt_session *s, int err)
 
 void kt_session_dead(struct kt_session *s, int err)
 {
-	if (kt_stop(s, err) && s->kt->death_event)
-		eventfd_signal(s->kt->death_event);
+	if (kt_stop(s, err) && s->server)
+		netdev_work_sched(s->kt->dev, BIT(0));
 }
 
 void kt_session_free(struct kt_session *s)
@@ -77,7 +77,7 @@ void kt_recv(struct kt_session *s, struct sk_buff *skb)
 
 	/* process context for TCP */
 	local_bh_disable();
-	if (kt->death_event && s->id > READ_ONCE(kt->selected))
+	if (s->server && s->id > READ_ONCE(kt->selected))
 		kt_select(s, false);
 	skb_scrub_packet(skb, true);
 	skb_clear_hash(skb);
@@ -144,6 +144,24 @@ static int kt_dev_init(struct net_device *dev)
 	return gro_cells_init(&kt->gro_cells, dev);
 }
 
+/* ndo_work holds RTNL, just like netlink and device teardown. */
+static void kt_reap(struct net_device *dev, unsigned long events)
+{
+	struct kt_dev *kt = netdev_priv(dev);
+	struct kt_session *s, *tmp;
+
+	list_for_each_entry_safe(s, tmp, &kt->sessions, node) {
+		int err = READ_ONCE(s->error);
+
+		if (s->server && err) {
+			u32 id = s->id;
+
+			kt_session_del(s);
+			netdev_info(dev, "session %u dead: %pe\n", id, ERR_PTR(-err));
+		}
+	}
+}
+
 static void kt_dev_uninit(struct net_device *dev)
 {
 	struct kt_dev *kt = netdev_priv(dev);
@@ -151,16 +169,13 @@ static void kt_dev_uninit(struct net_device *dev)
 
 	list_for_each_entry_safe(s, tmp, &kt->sessions, node)
 		kt_session_del(s);
-	if (kt->death_event) {
-		eventfd_signal(kt->death_event);
-		eventfd_ctx_put(kt->death_event);
-	}
 	gro_cells_destroy(&kt->gro_cells);
 }
 
 static const struct net_device_ops kt_netdev_ops = {
 	.ndo_init = kt_dev_init,
 	.ndo_uninit = kt_dev_uninit,
+	.ndo_work = kt_reap,
 	.ndo_start_xmit = kt_xmit,
 };
 
@@ -197,7 +212,6 @@ static int __init kt_module_init(void)
 {
 	int err;
 
-	kt_tcp_init();
 	err = rtnl_link_register(&kt_link_ops);
 	if (err)
 		return err;

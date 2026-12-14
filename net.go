@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 )
 
@@ -21,24 +22,13 @@ const (
 	chinaFile = "/var/lib/kerntun/china.txt"
 )
 
-// run executes one command line (split on spaces), feeding it stdin.
-func run(stdin, cmdline string) error {
-	f := strings.Fields(cmdline)
-	cmd := exec.Command(f[0], f[1:]...)
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
+func run(input, name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input)
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %w: %s", cmdline, err, bytes.TrimSpace(out))
-	}
-	return nil
-}
-
-func sh(cmdlines ...string) error {
-	for _, c := range cmdlines {
-		if err := run("", c); err != nil {
-			return err
-		}
+		return fmt.Errorf("%s: %w: %s", cmd, err, bytes.TrimSpace(out))
 	}
 	return nil
 }
@@ -59,10 +49,10 @@ table inet kerntun_guard {
     iifname { %[1]s } ct direction reply ct state established,related meta oifkind { "bridge", "veth" } accept
   }
 }
-`, exits), "nft -f -")
+`, exits), "nft", "-f", "-")
 }
 
-func (c *client) applyMode(initial bool) error {
+func (c *client) applyMode() error {
 	data, err := os.ReadFile(modeFile)
 	if err != nil {
 		return err
@@ -73,56 +63,43 @@ func (c *client) applyMode(initial bool) error {
 		if err := guard(false); err != nil {
 			return err
 		}
-		// The direct resolver owns sockets in physical, independent of kv0.
-		if c.stopDNS != nil {
-			c.stopDNS()
-			c.stopDNS = nil
-		}
+		// Direct DNS uses sockets in physical, independent of kv0.
+		c.closeDNS()
 		if mode != "global" {
 			return fmt.Errorf("invalid mode %q", mode)
 		}
 	}
+
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return err
 	}
-	var hasTunnel, hasBypass bool
+	var tunnel, bypass bool
 	for _, ifc := range ifaces {
-		hasTunnel = hasTunnel || ifc.Name == "kt0"
-		hasBypass = hasBypass || ifc.Name == "kv0"
+		tunnel = tunnel || ifc.Name == "kt0"
+		bypass = bypass || ifc.Name == "kv0"
 	}
-	if !smart && hasBypass {
-		if err := sh("ip link del kv0"); err != nil {
+	if c.mode == "" {
+		if err := setupTunnel(c.cfg, !tunnel); err != nil {
 			return err
 		}
 	}
-	if initial {
-		var create string
-		if !hasTunnel {
-			create = "link add kt0 type kerntun\n"
-		}
-		if err := run(create+"addr replace "+c.cfg.Address.String()+" peer "+serverInner+" dev kt0\n"+
-			"link set kt0 up\nroute replace default dev kt0\n", "ip -batch -"); err != nil {
-			return err
-		}
-		if err := cake("kt0", c.cfg.Up); err != nil {
-			return err
-		}
-	}
+
+	var setup errgroup.Group
 	dns := c.cfg.DNS
 	if smart {
-		if err := setupBypass(c.cfg, hasBypass); err != nil {
+		if err := c.setupBypass(!bypass); err != nil {
 			return err
 		}
-		if c.stopDNS == nil {
-			if c.stopDNS, err = c.startDNS(); err != nil {
-				return err
-			}
-		}
 		dns = c.cfg.Address
+	} else if bypass {
+		setup.Go(func() error { return run("", "ip", "link", "del", "kv0") })
 	}
-	if err := sh("resolvectl dns kt0 "+dns.String(), "resolvectl domain kt0 ~.",
-		"resolvectl llmnr kt0 no", "resolvectl mdns kt0 no", "resolvectl flush-caches"); err != nil {
+	setup.Go(func() error { return run("", "resolvectl", "dns", "kt0", dns.String()) })
+	if err := setup.Wait(); err != nil {
+		return err
+	}
+	if err := run("", "resolvectl", "flush-caches"); err != nil {
 		return err
 	}
 	if smart {
@@ -134,32 +111,66 @@ func (c *client) applyMode(initial bool) error {
 	return nil
 }
 
-func setupBypass(cfg *ClientConfig, exists bool) error {
+func setupTunnel(cfg *ClientConfig, create bool) error {
+	var batch string
+	if create {
+		batch = "link add kt0 type kerntun\n"
+	}
+	batch += "addr replace " + cfg.Address.String() + " peer " + serverInner + " dev kt0\n" +
+		"link set kt0 up\nroute replace default dev kt0\n"
+	if err := run(batch, "ip", "-batch", "-"); err != nil {
+		return err
+	}
+	var setup errgroup.Group
+	setup.Go(func() error { return cake("kt0", cfg.Up) })
+	for _, opt := range [][2]string{{"domain", "~."}, {"llmnr", "no"}, {"mdns", "no"}} {
+		setup.Go(func() error { return run("", "resolvectl", opt[0], "kt0", opt[1]) })
+	}
+	return setup.Wait()
+}
+
+func (c *client) setupBypass(create bool) error {
+	if !c.cfg.CNDNS.Is4() {
+		return fmt.Errorf("smart mode requires an IPv4 cn_dns")
+	}
 	china, err := os.ReadFile(chinaFile)
 	if err != nil {
 		return err
 	}
-	nft, routes := bypassRules(cfg.Server, china)
-	if err := run(nft, "ip netns exec physical nft -f -"); err != nil {
+	nft, routes, err := bypassRules(c.cfg.Server, string(china), create)
+	if err != nil {
 		return err
 	}
-	if !exists {
-		if err := sh("ip link add kv0 type veth peer name kv1 netns physical"); err != nil {
+
+	// A new kv1 stays down until its filter and both lists are ready.
+	var setup errgroup.Group
+	setup.Go(func() error { return run(nft, "ip", "netns", "exec", "physical", "nft", "-f", "-") })
+	setup.Go(func() error { return run(routes, "ip", "-batch", "-") })
+	var domains map[string]bool
+	if c.stopDNS == nil {
+		setup.Go(func() error {
+			var err error
+			domains, err = readDomains()
 			return err
-		}
+		})
 	}
-	if err := sh("ip netns exec physical sysctl -w net.ipv4.ip_forward=1"); err != nil {
+	if err := setup.Wait(); err != nil {
 		return err
 	}
-	if err := run("addr replace 10.98.0.1/30 dev kv1\nlink set kv1 up\n", "ip -n physical -batch -"); err != nil {
+	if err := run("", "ip", "netns", "exec", "physical", "sysctl", "-w", "net.ipv4.ip_forward=1"); err != nil {
 		return err
 	}
-	return run(routes, "ip -batch -")
+	if err := run("addr replace 10.98.0.1/30 dev kv1\nlink set kv1 up\n", "ip", "-n", "physical", "-batch", "-"); err != nil {
+		return err
+	}
+	if c.stopDNS == nil {
+		c.stopDNS, err = c.startDNS(domains)
+	}
+	return err
 }
 
-func bypassRules(server netip.Addr, china []byte) (string, string) {
-	const head = `add table inet kerntun
-delete table inet kerntun
+func bypassRules(server netip.Addr, china string, create bool) (string, string, error) {
+	const head = `destroy table inet kerntun
 table inet kerntun {
   set direct4 { type ipv4_addr; flags interval; auto-merge; elements = { `
 	const tail = ` } }
@@ -180,10 +191,13 @@ table inet kerntun {
 
 	// Allow for a separator and one route per line, plus the fixed rules.
 	var nft, routes strings.Builder
-	lines := bytes.Count(china, []byte{'\n'})
+	lines := strings.Count(china, "\n")
 	nft.Grow(len(china) + lines + 1024)
 	routes.Grow(len(china) + lines*(len(replace)+len(via)) + 512)
 	nft.WriteString(head)
+	if create {
+		routes.WriteString("link add kv0 type veth peer name kv1 netns physical\n")
+	}
 	routes.WriteString("addr replace 10.98.0.2/30 dev kv0\nlink set kv0 up\nroute flush dev kv0 proto 98\n")
 
 	add := func(prefix string) {
@@ -199,13 +213,19 @@ table inet kerntun {
 	add("172.16.0.0/12")
 	add("192.168.0.0/16")
 	add(server.String() + "/32")
-	for line := range bytes.Lines(china) {
-		if p := bytes.TrimSpace(line); len(p) != 0 && p[0] != '#' {
-			add(string(p))
+	for line := range strings.Lines(china) {
+		p := strings.TrimSpace(line)
+		if p == "" || p[0] == '#' {
+			continue
 		}
+		prefix, err := netip.ParsePrefix(p)
+		if err != nil || !prefix.Addr().Is4() {
+			return "", "", fmt.Errorf("%s: invalid IPv4 prefix %q", chinaFile, p)
+		}
+		add(p)
 	}
 	nft.WriteString(tail)
-	return nft.String(), routes.String()
+	return nft.String(), routes.String(), nil
 }
 
 // Sockets stay in physical after the calling thread returns to its own namespace.
@@ -224,7 +244,7 @@ func inPhysical[T any](c *client, dial func() (T, error)) (v T, err error) {
 }
 
 func cake(dev string, mbit int) error {
-	return sh(fmt.Sprintf("tc qdisc replace dev %s root cake bandwidth %dmbit overhead 54", dev, mbit))
+	return run("", "tc", "qdisc", "replace", "dev", dev, "root", "cake", "bandwidth", strconv.Itoa(mbit)+"mbit", "overhead", "54")
 }
 
 func setupServer(cfg *ServerConfig, peers []*peer) error {
@@ -247,10 +267,10 @@ func setupServer(cfg *ServerConfig, peers []*peer) error {
 		fmt.Fprintf(&links, "link add %s type kerntun\naddr add %s/32 peer %s/32 dev %s\nlink set %s up\n",
 			p.dev, serverInner, p.address, p.dev, p.dev)
 	}
-	if err := run(links.String(), "ip -batch -"); err != nil {
+	if err := run(links.String(), "ip", "-batch", "-"); err != nil {
 		return err
 	}
-	if err := sh("sysctl -w net.ipv4.ip_forward=1"); err != nil {
+	if err := run("", "sysctl", "-w", "net.ipv4.ip_forward=1"); err != nil {
 		return err
 	}
 	// The server's configured bandwidth is its total egress; each client's own
@@ -258,8 +278,7 @@ func setupServer(cfg *ServerConfig, peers []*peer) error {
 	if err := cake(cfg.WAN, cfg.Bandwidth); err != nil {
 		return err
 	}
-	return run(fmt.Sprintf(`add table inet kerntun
-delete table inet kerntun
+	return run(fmt.Sprintf(`destroy table inet kerntun
 table inet kerntun {
   chain input { type filter hook input priority 0;
     iifname "kt-*" ip daddr 10.99.0.1 meta l4proto { udp, tcp } th dport 53 accept
@@ -279,7 +298,7 @@ table inet kerntun {
     iifname "kt-*" oifname %[1]q masquerade
   }
 }
-`, cfg.WAN), "nft -f -")
+`, cfg.WAN), "nft", "-f", "-")
 }
 
 // wanAddr returns the first IPv4 address of the WAN interface, where the server listens.
