@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="248" viewBox="0 0 880 248" role="img" aria-labelledby="title desc" xml:lang="en">
+  <title id="title">Traffic paths in Kerntun</title>
+  <desc id="desc">Both modes send traffic through kt0 to the VPS over UDP or TCP. Only Smart mode allows direct connections through kv0 to selected destinations.</desc>
+  <defs>
+    <pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="11" cy="11" r="1.1" fill="#28434c"/>
+    </pattern>
+  </defs>
+  <rect width="880" height="248" rx="12" fill="#0d2027"/>
+  <rect width="880" height="248" rx="12" fill="url(#grid)"/>
+
+  <g fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <g stroke="#ecf5f7">
+      <rect x="51" y="94" width="64" height="43" rx="5" fill="#152f39"/>
+      <path d="M43 146h80m-52-38 8 8-8 8m17 0h9"/>
+      <path d="M129 124h35"/>
+    </g>
+    <path stroke="#59e8c0" d="M164 124c51 0 44-56 99-56h394"/>
+    <path stroke="#ffc77a" stroke-dasharray="10 11" d="M164 124c51 0 44 56 99 56h394"/>
+    <circle cx="164" cy="124" r="7" stroke="#ecf5f7" fill="#0d2027"/>
+    <circle cx="282" cy="180" r="9" stroke="#ffc77a" fill="#0d2027"/>
+    <path stroke="#ffc77a" d="m645 171 13 9-13 9"/>
+
+    <g stroke="#59e8c0">
+      <path fill="#0d2027" d="m282 46 21 5v18c0 10-10 18-21 22-11-4-21-12-21-22V51z"/>
+      <path fill="#59e8c0" stroke="none" d="m282 55 13 3v11c0 5-6 10-13 13-7-3-13-8-13-13V58z"/>
+      <path d="m645 59 13 9-13 9"/>
+      <g stroke-width="2.5">
+        <path fill="#123f40" d="M361 33h219a15 35 0 0 1 0 70H361a15 35 0 0 1 0-70z"/>
+        <ellipse cx="361" cy="68" rx="15" ry="35" fill="#0d292e"/>
+        <path d="M357 68h20m94-6h26l-6-6m6 18h-26l6 6"/>
+      </g>
+      <rect x="684" y="40" width="62" height="23" rx="5" fill="#123f40"/>
+      <rect x="684" y="73" width="62" height="23" rx="5" fill="#123f40"/>
+      <path d="M697 51h2m-2 34h2"/>
+    </g>
+
+    <g stroke="#ffc77a" stroke-width="3.5">
+      <circle cx="715" cy="180" r="30" fill="#362e29"/>
+      <ellipse cx="715" cy="180" rx="13" ry="30"/>
+      <path d="M685 180h60"/>
+    </g>
+  </g>
+
+  <g font-family="system-ui, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="26" font-weight="600" text-anchor="middle">
+    <text x="83" y="187" fill="#ecf5f7">Apps</text>
+    <g fill="#86f5d5">
+      <text x="282" y="124" font-family="monospace">kt0</text>
+      <text x="427" y="77">UDP</text>
+      <text x="542" y="77">TCP</text>
+      <text x="804" y="77">VPS</text>
+    </g>
+    <g fill="#ffd69c">
+      <text x="282" y="220" font-family="monospace">kv0</text>
+      <text x="475" y="163">Smart mode only</text>
+      <text x="804" y="189">Direct</text>
+    </g>
+  </g>
+</svg>
